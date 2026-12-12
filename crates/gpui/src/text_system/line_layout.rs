@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use super::LineWrapper;
+use super::{LineWrapper, bidi_wrap::wrap_in_reading_order};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -846,6 +846,13 @@ impl LineLayoutCache {
             } else {
                 SmallVec::new()
             };
+            let (unwrapped_layout, wrap_boundaries) = wrap_in_reading_order(
+                unwrapped_layout,
+                wrap_boundaries,
+                text.as_ref(),
+                wrap_width,
+                max_lines,
+            );
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
@@ -1066,7 +1073,11 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
+    use crate::{
+        Bounds, DevicePixels, Font, FontMetrics, GlyphId, NoopTextSystem, RenderGlyphParams,
+        TextRenderingMode, TextRun, TextSystem, WindowTextSystem, font,
+    };
+    use std::borrow::Cow;
 
     #[test]
     fn shape_line_shares_its_text_with_the_layout_cache() {
@@ -1219,32 +1230,181 @@ mod tests {
         );
     }
 
+    /// Shapes each character as one glyph and lays the line out right to left, as a platform text
+    /// system lays out a paragraph that holds only right-to-left characters: the text's last
+    /// character is leftmost.
+    struct RightToLeftTextSystem(NoopTextSystem);
+
+    impl PlatformTextSystem for RightToLeftTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            self.0.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.0.all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+            self.0.font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.0.font_metrics(font_id)
+        }
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            self.0.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            self.0.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.0.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<DevicePixels>> {
+            self.0.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.0.rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            let mut layout = self.0.layout_line(text, font_size, runs);
+            for run in &mut layout.runs {
+                let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+                let indices: Vec<usize> = glyphs.iter().rev().map(|glyph| glyph.index).collect();
+                for (glyph, index) in glyphs.iter_mut().zip(indices) {
+                    glyph.index = index;
+                }
+                run.glyphs = ShapedGlyphs::from_vec(glyphs);
+            }
+            layout
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.0.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    /// Wraps `text` in a 10 px font, where `RightToLeftTextSystem` makes each glyph 6 px wide.
+    fn wrap_right_to_left(
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) -> Arc<WrappedLineLayout> {
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(1),
+        }];
+        let cache = LineLayoutCache::new(
+            Arc::new(RightToLeftTextSystem(NoopTextSystem::new())),
+            Arc::default(),
+        );
+        cache.layout_wrapped_line(text, px(10.), &runs, Some(wrap_width), max_lines)
+    }
+
+    /// The lowest and highest text index among the glyphs painted on each wrapped row.
+    fn row_index_ranges(layout: &WrappedLineLayout) -> Vec<(usize, usize)> {
+        let mut boundaries = layout.wrap_boundaries.iter().peekable();
+        let mut rows = vec![(usize::MAX, 0)];
+        for (run_ix, run) in layout.unwrapped_layout.runs.iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                if boundaries
+                    .next_if_eq(&&WrapBoundary { run_ix, glyph_ix })
+                    .is_some()
+                {
+                    rows.push((usize::MAX, 0));
+                }
+                let row = rows.last_mut().unwrap();
+                row.0 = row.0.min(glyph.index);
+                row.1 = row.1.max(glyph.index);
+            }
+        }
+        rows
+    }
+
+    /// A right-to-left paragraph reads from its first row down: the first row holds the opening
+    /// words, as in a browser. Platform text systems return the line in display order, where the
+    /// opening words are rightmost, so cutting it from the left used to put the closing words
+    /// on the first row (zed-industries/gpui#438).
     #[test]
     fn test_wrap_right_to_left_text() {
-        for (text, indices, expected_boundaries) in [
-            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![4]),
-            ("a אבג b", vec![0, 1, 6, 4, 2, 8, 9], vec![2, 6]),
-        ] {
-            let mut layout = make_layout(
-                indices
-                    .iter()
-                    .enumerate()
-                    .map(|(position, index)| glyph_at(position as f32 * 10., *index))
-                    .collect(),
-            );
-            layout.width = px(indices.len() as f32 * 10.);
-            layout.len = text.len();
-            assert_eq!(
-                layout.compute_wrap_boundaries(text, px(40.), None, &mut WrapScratch::default()),
-                expected_boundaries
-                    .into_iter()
-                    .map(|glyph_ix| WrapBoundary {
-                        run_ix: 0,
-                        glyph_ix
-                    })
-                    .collect::<SmallVec<[WrapBoundary; 1]>>(),
-                "{text:?}",
-            );
+        // "אבג דהו": each Hebrew letter takes two bytes, so "אבג " is bytes 0..7 and "דהו" is
+        // bytes 7..13. Only "דהו" and "אבג" fit on a row together with the space.
+        let layout = wrap_right_to_left("אבג דהו", px(30.), None);
+        assert_eq!(row_index_ranges(&layout), [(0, 6), (7, 11)]);
+
+        // The rows lie end to end, so painting and hit testing see one line. The space that
+        // ends the first row is displayed first and takes no room, so "אבג" starts at 0.
+        let positions: Vec<f32> = layout
+            .unwrapped_layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| f32::from(glyph.position.x))
+            .collect();
+        assert_eq!(positions, [0., 0., 6., 12., 18., 24., 30.]);
+        assert_eq!(layout.unwrapped_layout.width, px(36.));
+    }
+
+    #[test]
+    fn test_wrap_right_to_left_text_in_reading_order_across_many_rows() {
+        // Five words of four letters, 9 bytes each with its space: two words fit on a row of 60 px.
+        let text = "אבגד הוזח טיכל מנסע פצקר";
+        let rows = row_index_ranges(&wrap_right_to_left(text, px(60.), None));
+        assert_eq!(rows, [(0, 17), (18, 35), (36, 42)]);
+    }
+
+    #[test]
+    fn test_wrap_right_to_left_text_keeps_the_rest_on_the_last_row_of_a_line_clamp() {
+        let text = "אבגד הוזח טיכל מנסע פצקר";
+        let rows = row_index_ranges(&wrap_right_to_left(text, px(60.), Some(2)));
+        assert_eq!(rows, [(0, 17), (18, 42)]);
+    }
+
+    #[test]
+    fn test_hit_testing_right_to_left_text_finds_the_row_a_click_is_on() {
+        let line_height = px(10.);
+        let layout = wrap_right_to_left("אבג דהו", px(30.), None);
+
+        // The first row holds "אבג " (bytes 0..7), the second "דהו" (bytes 7..13). The end of the
+        // text, index 13, is the closest index to a click past the last glyph.
+        for x in 0..18 {
+            let first_row = point(px(x as f32), px(5.));
+            let second_row = point(px(x as f32), px(15.));
+            for (position, rows) in [(first_row, 0..=6), (second_row, 7..=13)] {
+                let index = layout
+                    .index_for_position(position, line_height)
+                    .expect("the click is on the text");
+                assert!(
+                    rows.contains(&index),
+                    "{position:?} is on {rows:?}: {index}"
+                );
+            }
+        }
+        // `closest_index_for_position` near the right end of a right-to-left row finds the glyph
+        // displayed first in the next row, so only the start of each row is checked.
+        for x in [1., 7.] {
+            let first_row = point(px(x), px(5.));
+            let second_row = point(px(x), px(15.));
+            for (position, rows) in [(first_row, 0..=6), (second_row, 7..=13)] {
+                let index = layout
+                    .closest_index_for_position(position, line_height)
+                    .expect("the click is on the text");
+                assert!(
+                    rows.contains(&index),
+                    "{position:?} is on {rows:?}: {index}"
+                );
+            }
         }
     }
 
