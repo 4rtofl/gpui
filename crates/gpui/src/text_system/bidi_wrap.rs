@@ -1,3 +1,4 @@
+// Added by 4rtofl to gpui 0.3.0 (Apache-2.0): see FORK.md.
 //! Wrapping right-to-left and mixed-direction text in reading order.
 //!
 //! A platform text system shapes a whole paragraph as one line with its glyphs in display
@@ -42,7 +43,7 @@ pub(super) fn wrap_in_reading_order(
 /// Whether `text` holds characters written right to left: Hebrew, Arabic, Syriac, Thaana, N'Ko
 /// and the other scripts of their blocks, their presentation forms, or an explicit right-to-left
 /// mark or embedding.
-fn has_rtl(text: &str) -> bool {
+pub(super) fn has_rtl(text: &str) -> bool {
     !text.is_ascii()
         && text.chars().any(|c| {
             matches!(

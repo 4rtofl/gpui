@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
@@ -13,8 +14,12 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_bidi::{BidiClass, bidi_class};
 
-use super::{LineWrapper, bidi_wrap::wrap_in_reading_order};
+use super::{
+    LineWrapper,
+    bidi_wrap::{has_rtl, wrap_in_reading_order},
+};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -229,6 +234,244 @@ impl IntoIterator for ShapedGlyphs {
     }
 }
 
+/// Glyphs that share a source index, with the edges of the space they take in their row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VisualCluster {
+    /// The index of the cluster's first byte.
+    pub(crate) index: usize,
+    /// The index of the next cluster in the text, or the end of the row after the last one.
+    pub(crate) next_index: usize,
+    pub(crate) left: Pixels,
+    pub(crate) right: Pixels,
+    pub(crate) right_to_left: bool,
+}
+
+impl VisualCluster {
+    /// Where the caret goes before the cluster.
+    fn leading_edge(&self) -> Pixels {
+        if self.right_to_left {
+            self.right
+        } else {
+            self.left
+        }
+    }
+
+    /// Where the caret goes after the cluster.
+    fn trailing_edge(&self) -> Pixels {
+        if self.right_to_left {
+            self.left
+        } else {
+            self.right
+        }
+    }
+
+    /// The caret positions at the left and at the right edge.
+    fn edge_indices(&self) -> (usize, usize) {
+        if self.right_to_left {
+            (self.next_index, self.index)
+        } else {
+            (self.index, self.next_index)
+        }
+    }
+}
+
+/// A row of a line: the glyphs from one wrap boundary to the next, from left to right.
+pub(crate) struct VisualRow<'a> {
+    layout: &'a LineLayout,
+    /// The text of the line, or nothing if it has no right-to-left characters.
+    text: &'a str,
+    start: WrapBoundary,
+    end: WrapBoundary,
+    /// The bytes of the line that the row holds.
+    pub(crate) range: Range<usize>,
+    /// Where the row starts and ends in the line before wrapping.
+    x: Range<Pixels>,
+}
+
+impl VisualRow<'_> {
+    /// The glyphs with their fonts, placed from the left of the row.
+    pub(crate) fn glyphs(&self) -> impl Iterator<Item = (FontId, Pixels, &ShapedGlyph)> {
+        let (start, end) = (self.start, self.end);
+        self.layout
+            .runs
+            .iter()
+            .enumerate()
+            .skip(start.run_ix)
+            .take(end.run_ix + 1 - start.run_ix)
+            .flat_map(move |(run_ix, run)| {
+                let from = if run_ix == start.run_ix {
+                    start.glyph_ix
+                } else {
+                    0
+                };
+                let to = if run_ix == end.run_ix {
+                    end.glyph_ix
+                } else {
+                    run.glyphs.len()
+                };
+                run.glyphs[from..to]
+                    .iter()
+                    .map(move |glyph| (run.font_id, glyph.position.x - self.x.start, glyph))
+            })
+    }
+
+    pub(crate) fn width(&self) -> Pixels {
+        self.x.end - self.x.start
+    }
+
+    /// The width without the white space that ends the row at its right.
+    pub(crate) fn width_without_trailing_space(&self, text: &str) -> Pixels {
+        let mut width = self.width();
+        let mut end = self.range.end;
+        for cluster in self.clusters().iter().rev() {
+            let is_space = text
+                .get(cluster.index..)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+            if !is_space || cluster.right_to_left || cluster.next_index != end {
+                break;
+            }
+            width = cluster.left;
+            end = cluster.index;
+        }
+        // A row of nothing but spaces keeps its place.
+        if width > px(0.) { width } else { self.width() }
+    }
+
+    /// The clusters of the row, the glyphs that share an index, from left to right.
+    ///
+    /// Glyphs don't record their direction. That of a letter or a digit is its own. That of a sign
+    /// or a space is inferred from its neighbors: it runs left to right if the next character in
+    /// the text is drawn on its right or the previous one on its left, and right to left if it's
+    /// the other way around. One between characters of the other direction has neither, and counts
+    /// as left to right. Its edges are then direction boundaries, where both positions are valid
+    /// places for the caret.
+    pub(crate) fn clusters(&self) -> Vec<VisualCluster> {
+        let mut starts: Vec<(usize, Pixels)> = Vec::new();
+        for (_, x, glyph) in self.glyphs() {
+            if starts.last().is_none_or(|&(index, _)| index != glyph.index) {
+                starts.push((glyph.index, x));
+            }
+        }
+        let mut logical_order: Vec<usize> = starts.iter().map(|&(index, _)| index).collect();
+        logical_order.sort_unstable();
+        logical_order.dedup();
+        let next_index = |index: usize| {
+            let position = logical_order.partition_point(|&start| start <= index);
+            logical_order
+                .get(position)
+                .copied()
+                .unwrap_or(self.range.end)
+        };
+        let previous_index = |index: usize| {
+            let position = logical_order.partition_point(|&start| start < index);
+            position
+                .checked_sub(1)
+                .map(|position| logical_order[position])
+        };
+
+        (0..starts.len())
+            .map(|ix| {
+                let (index, left) = starts[ix];
+                let right = starts.get(ix + 1).map_or(self.width(), |&(_, x)| x);
+                let left_neighbor = ix.checked_sub(1).map(|ix| starts[ix].0);
+                let right_neighbor = starts.get(ix + 1).map(|&(index, _)| index);
+                let next = next_index(index);
+                let previous = previous_index(index);
+                let right_to_left = self.own_direction(index).unwrap_or_else(|| {
+                    let left_to_right = right_neighbor == Some(next)
+                        || (left_neighbor.is_some() && left_neighbor == previous);
+                    !left_to_right
+                        && (left_neighbor == Some(next)
+                            || (right_neighbor.is_some() && right_neighbor == previous))
+                });
+                VisualCluster {
+                    index,
+                    next_index: next,
+                    left,
+                    right,
+                    right_to_left,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the character at `index` is one that runs right to left by itself, or left to right.
+    fn own_direction(&self, index: usize) -> Option<bool> {
+        match bidi_class(self.text.get(index..)?.chars().next()?) {
+            BidiClass::R | BidiClass::AL => Some(true),
+            BidiClass::L | BidiClass::EN | BidiClass::AN => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Where the caret goes before the character at `index`: at the left of a left-to-right
+    /// character and at the right of a right-to-left one.
+    pub(crate) fn caret_x(&self, index: usize) -> Pixels {
+        let clusters = self.clusters();
+        if let Some(cluster) = clusters
+            .iter()
+            .filter(|cluster| cluster.index >= index)
+            .min_by_key(|cluster| cluster.index)
+        {
+            return cluster.leading_edge();
+        }
+        clusters
+            .iter()
+            .max_by_key(|cluster| cluster.index)
+            .map_or(px(0.), VisualCluster::trailing_edge)
+    }
+
+    /// The index whose caret is closest to `x`.
+    pub(crate) fn closest_caret_index(&self, x: Pixels) -> usize {
+        let mut closest = None;
+        for cluster in self.clusters() {
+            let (left_index, right_index) = cluster.edge_indices();
+            for (edge, index) in [(cluster.left, left_index), (cluster.right, right_index)] {
+                let distance = (edge - x).abs();
+                if closest.is_none_or(|(closest_distance, _)| distance < closest_distance) {
+                    closest = Some((distance, index));
+                }
+            }
+        }
+        closest.map_or(self.range.start, |(_, index)| index)
+    }
+
+    /// The index of the character at `x`, or, past an end of the row, the caret position there.
+    pub(crate) fn index_at(&self, x: Pixels) -> Result<usize, usize> {
+        let clusters = self.clusters();
+        let (Some(first), Some(last)) = (clusters.first(), clusters.last()) else {
+            return Err(self.range.start);
+        };
+        if x < px(0.) {
+            return Err(first.edge_indices().0);
+        }
+        if x >= self.width() {
+            return Err(last.edge_indices().1);
+        }
+        Ok(clusters
+            .iter()
+            .rev()
+            .find(|cluster| cluster.left <= x)
+            .unwrap_or(first)
+            .index)
+    }
+
+    /// The spans that the characters in `range` take, from left to right.
+    pub(crate) fn spans(&self, range: &Range<usize>) -> Vec<Range<Pixels>> {
+        let mut spans: Vec<Range<Pixels>> = Vec::new();
+        for cluster in self.clusters() {
+            if !range.contains(&cluster.index) || cluster.left >= cluster.right {
+                continue;
+            }
+            match spans.last_mut() {
+                Some(span) if span.end == cluster.left => span.end = cluster.right,
+                _ => spans.push(cluster.left..cluster.right),
+            }
+        }
+        spans
+    }
+}
+
 /// A single glyph, ready to paint.
 #[derive(Clone, Debug)]
 pub struct ShapedGlyph {
@@ -246,6 +489,69 @@ pub struct ShapedGlyph {
 }
 
 impl LineLayout {
+    /// Whether the glyphs, from left to right, go through the text from its start to its end, as
+    /// they do without right-to-left characters.
+    pub(crate) fn is_byte_ordered(&self) -> bool {
+        let mut last = 0;
+        self.runs.iter().all(|run| {
+            let (Some(first), Some(end)) = (run.glyphs.first(), run.glyphs.last()) else {
+                return true;
+            };
+            let follows = first.index >= last;
+            last = end.index;
+            follows
+                && matches!(
+                    run.glyphs.order,
+                    GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending
+                )
+        })
+    }
+
+    /// The rows that `boundaries` cut the line into.
+    pub(crate) fn visual_rows<'a>(
+        &'a self,
+        text: &'a str,
+        boundaries: &[WrapBoundary],
+    ) -> Vec<VisualRow<'a>> {
+        let line_end = WrapBoundary {
+            run_ix: self.runs.len().saturating_sub(1),
+            glyph_ix: self.runs.last().map_or(0, |run| run.glyphs.len()),
+        };
+        let mut rows = Vec::with_capacity(boundaries.len() + 1);
+        let mut start = WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 0,
+        };
+        let mut start_x = px(0.);
+        for end in boundaries.iter().copied().map(Some).chain([None]) {
+            let end_x = end.map_or(self.width, |end| {
+                self.runs[end.run_ix].glyphs[end.glyph_ix].position.x
+            });
+            let end = end.unwrap_or(line_end);
+            rows.push(VisualRow {
+                layout: self,
+                text,
+                start,
+                end,
+                range: 0..self.len,
+                x: start_x..end_x,
+            });
+            start = end;
+            start_x = end_x;
+        }
+        // The glyph that a right-to-left row starts with is the last one of its text.
+        for ix in 1..rows.len() {
+            let start = rows[ix]
+                .glyphs()
+                .map(|(_, _, glyph)| glyph.index)
+                .min()
+                .unwrap_or(self.len);
+            rows[ix - 1].range.end = start;
+            rows[ix].range.start = start;
+        }
+        rows
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
@@ -482,6 +788,9 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    /// The text of the line, if any of it runs right to left.
+    pub(crate) right_to_left_text: Option<SharedString>,
 }
 
 /// A boundary at which a line was wrapped
@@ -571,6 +880,16 @@ impl WrappedLineLayout {
         closest: bool,
     ) -> Result<usize, usize> {
         let wrapped_line_ix = (position.y / line_height) as usize;
+        if !self.is_left_to_right() {
+            let rows = self.rows();
+            let row = rows.get(wrapped_line_ix).ok_or(0usize)?;
+            let index = row.index_at(position.x)?;
+            return Ok(if closest {
+                row.closest_caret_index(position.x)
+            } else {
+                index
+            });
+        }
 
         let wrapped_line_start_index;
         let wrapped_line_start_x;
@@ -622,8 +941,54 @@ impl WrappedLineLayout {
         }
     }
 
+    pub(crate) fn rows(&self) -> Vec<VisualRow<'_>> {
+        self.unwrapped_layout.visual_rows(
+            self.right_to_left_text.as_deref().unwrap_or_default(),
+            &self.wrap_boundaries,
+        )
+    }
+
+    /// Whether the characters go from left to right through the whole line, in the order of the
+    /// text. The methods about rows are for lines that don't: in those that do, a row starts at the
+    /// glyph of its wrap boundary.
+    pub fn is_left_to_right(&self) -> bool {
+        self.right_to_left_text.is_none()
+    }
+
+    /// The bytes that each row holds and its width, from the first one down.
+    pub fn row_extents(&self) -> Vec<(Range<usize>, Pixels)> {
+        self.rows()
+            .into_iter()
+            .map(|row| (row.range.clone(), row.width()))
+            .collect()
+    }
+
+    /// Where the caret goes in a row, from the row's left: at the side of the character at `index` where reading
+    /// comes to it, or, at the end of the row, at the side where it leaves the last character.
+    pub fn caret_x_in_row(&self, row: usize, index: usize) -> Option<Pixels> {
+        self.rows().get(row).map(|row| row.caret_x(index))
+    }
+
+    /// The spans that the characters in `range` take in a row, from left to right.
+    pub fn spans_in_row(&self, row: usize, range: Range<usize>) -> Vec<Range<Pixels>> {
+        self.rows()
+            .get(row)
+            .map(|row| row.spans(&range))
+            .unwrap_or_default()
+    }
+
     /// Returns the pixel position for the given byte index.
+    ///
+    /// Before a right-to-left character, that is at its right.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if !self.is_left_to_right() {
+            let rows = self.rows();
+            let (ix, row) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| index <= row.range.end)?;
+            return Some(point(row.caret_x(index), ix as f32 * line_height));
+        }
         let mut line_start_ix = 0;
         let line_end_indices = self
             .wrap_boundaries
@@ -853,10 +1218,12 @@ impl LineLayoutCache {
                 wrap_width,
                 max_lines,
             );
+            let right_to_left = !unwrapped_layout.is_byte_ordered() || has_rtl(&text);
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
+                right_to_left_text: right_to_left.then(|| text.clone()),
             });
             let key = Arc::new(CacheKey {
                 text,
@@ -1391,12 +1758,11 @@ mod tests {
                 );
             }
         }
-        // `closest_index_for_position` near the right end of a right-to-left row finds the glyph
-        // displayed first in the next row, so only the start of each row is checked.
-        for x in [1., 7.] {
-            let first_row = point(px(x), px(5.));
-            let second_row = point(px(x), px(15.));
-            for (position, rows) in [(first_row, 0..=6), (second_row, 7..=13)] {
+        // The first row ends at its left, at index 7, where the second row starts.
+        for x in 0..18 {
+            let first_row = point(px(x as f32), px(5.));
+            let second_row = point(px(x as f32), px(15.));
+            for (position, rows) in [(first_row, 0..=7), (second_row, 7..=13)] {
                 let index = layout
                     .closest_index_for_position(position, line_height)
                     .expect("the click is on the text");
@@ -1406,6 +1772,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_caret_in_right_to_left_text_goes_to_the_left() {
+        // "אבג " on the first row and "דהו" on the second, 6 px a letter.
+        let layout = wrap_right_to_left("אבג דהו", px(30.), None);
+        assert!(!layout.is_left_to_right());
+        assert_eq!(layout.row_extents(), [(0..7, px(18.)), (7..13, px(18.))]);
+        let carets = |row: usize, indices: &[usize]| -> Vec<f32> {
+            indices
+                .iter()
+                .map(|&index| f32::from(layout.caret_x_in_row(row, index).unwrap()))
+                .collect()
+        };
+        assert_eq!(carets(0, &[0, 2, 4, 6]), [18., 12., 6., 0.]);
+        assert_eq!(carets(1, &[7, 9, 11, 13]), [18., 12., 6., 0.]);
+        assert_eq!(layout.caret_x_in_row(2, 0), None);
+
+        let line_height = px(10.);
+        assert_eq!(
+            layout.position_for_index(9, line_height),
+            Some(point(px(12.), px(10.)))
+        );
+        for (x, index) in [(17., 7), (13., 9), (1., 13)] {
+            assert_eq!(
+                layout.closest_index_for_position(point(px(x), px(15.)), line_height),
+                Ok(index),
+                "a click at {x}"
+            );
+        }
+        // Past the ends of the row.
+        assert_eq!(
+            layout.closest_index_for_position(point(px(25.), px(15.)), line_height),
+            Err(7)
+        );
+        assert_eq!(
+            layout.closest_index_for_position(point(px(-5.), px(15.)), line_height),
+            Err(13)
+        );
+    }
+
+    /// Nothing is next to a lone letter to tell its direction by.
+    #[test]
+    fn a_caret_after_the_first_right_to_left_letter_is_at_its_left() {
+        let layout = wrap_right_to_left("א", px(30.), None);
+        assert!(!layout.is_left_to_right());
+        assert_eq!(layout.caret_x_in_row(0, 0), Some(px(6.)));
+        assert_eq!(layout.caret_x_in_row(0, 2), Some(px(0.)));
+
+        let layout = wrap_right_to_left("a", px(30.), None);
+        assert!(layout.is_left_to_right());
+        assert_eq!(layout.caret_x_in_row(0, 0), Some(px(0.)));
+        assert_eq!(layout.caret_x_in_row(0, 1), Some(px(6.)));
+    }
+
+    #[test]
+    fn a_range_across_directions_takes_a_span_on_each_side() {
+        // "ab אבג 12" in a left-to-right paragraph displays as "ab 12 גבא".
+        let text = "ab אבג 12";
+        let display = [0, 1, 2, 10, 11, 9, 7, 5, 3];
+        let mut layout = make_layout(
+            display
+                .iter()
+                .enumerate()
+                .map(|(column, &index)| glyph_at(column as f32 * 10., index))
+                .collect(),
+        );
+        layout.width = px(90.);
+        layout.len = text.len();
+        assert!(!layout.is_byte_ordered());
+        let rows = layout.visual_rows(text, &[]);
+        let row = &rows[0];
+        let directions: Vec<bool> = row
+            .clusters()
+            .iter()
+            .map(|cluster| cluster.right_to_left)
+            .collect();
+        assert_eq!(
+            directions,
+            [false, false, false, false, false, true, true, true, true]
+        );
+        // "b א": the "א" is at the end of the row.
+        assert_eq!(row.spans(&(1..5)), [px(10.)..px(30.), px(80.)..px(90.)]);
+        assert_eq!(row.spans(&(0..text.len())), [px(0.)..px(90.)]);
+        assert_eq!(row.caret_x(3), px(90.));
+        assert_eq!(row.caret_x(5), px(80.));
+        // After "2", the last character of the text.
+        assert_eq!(row.caret_x(text.len()), px(50.));
     }
 
     #[test]

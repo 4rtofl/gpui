@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
@@ -43,6 +44,7 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
+mod mirror;
 mod path_builder;
 mod path_winding;
 mod platform;
@@ -131,6 +133,7 @@ pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
+pub use mirror::*;
 pub use path_builder::*;
 pub(crate) use path_winding::*;
 pub use platform::*;

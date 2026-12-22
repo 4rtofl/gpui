@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 mod app_menu;
 mod keyboard;
 mod keystroke;
@@ -39,11 +40,11 @@ pub(crate) type PlatformScreenCaptureFrame =
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
-    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
-    hash, point, px, size,
+    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, HorizontalMap,
+    Hsla, ImageSource, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
+    PlatformInput, Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams,
+    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer,
+    SystemWindowTab, Task, Window, WindowControlArea, hash, point, px, size,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -2259,6 +2260,8 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
+    /// Where the coordinates of `handler` are in the window.
+    map: HorizontalMap,
 }
 
 #[expect(missing_docs)]
@@ -2275,7 +2278,13 @@ impl PlatformInputHandler {
             cx,
             handler,
             focus_id: None,
+            map: HorizontalMap::default(),
         }
+    }
+
+    pub(crate) fn placed(mut self, map: HorizontalMap) -> Self {
+        self.map = map;
+        self
     }
 
     pub(crate) fn with_focus(mut self, focus_id: crate::FocusId) -> Self {
@@ -2373,6 +2382,7 @@ impl PlatformInputHandler {
             .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
             .ok()
             .flatten()
+            .map(|bounds| self.map.bounds(bounds))
     }
 
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
@@ -2382,6 +2392,9 @@ impl PlatformInputHandler {
                     .selection_bounds_for_range(range_utf16, window, cx)
             })
             .unwrap_or_default()
+            .into_iter()
+            .map(|bounds| self.map.bounds(bounds))
+            .collect()
     }
 
     #[allow(dead_code)]
@@ -2438,7 +2451,9 @@ impl PlatformInputHandler {
         let marked_range = self.handler.marked_text_range(window, cx);
         let selection = self.handler.selected_text_range(true, window, cx)?;
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
-            self.handler.bounds_for_range(range, window, cx)
+            self.handler
+                .bounds_for_range(range, window, cx)
+                .map(|bounds| self.map.bounds(bounds))
         })
     }
 
@@ -2452,6 +2467,7 @@ impl PlatformInputHandler {
 
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
+        let point = self.map.point_back(point);
         self.cx
             .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
             .ok()
@@ -2474,6 +2490,7 @@ impl PlatformInputHandler {
             .update(|window, cx| self.handler.element_bounds(window, cx))
             .ok()
             .flatten()
+            .map(|bounds| self.map.bounds(bounds))
     }
 
     /// See [`InputHandler::text_length_utf16`].

@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use anyhow::{Context as _, bail};
 use schemars::{JsonSchema, json_schema};
 use serde::{
@@ -934,6 +935,15 @@ impl Background {
             self.colors[1].opacity(factor),
         ];
         background
+    }
+
+    /// The background with a gradient that runs to the other side.
+    pub(crate) fn mirrored(mut self) -> Self {
+        if self.tag == BackgroundTag::LinearGradient {
+            self.gradient_angle_or_pattern_height =
+                (360. - self.gradient_angle_or_pattern_height).rem_euclid(360.);
+        }
+        self
     }
 
     /// Returns whether the background color is transparent.

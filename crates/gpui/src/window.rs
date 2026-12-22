@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -12,20 +13,21 @@ use crate::{
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    GlyphId, GpuSpecs, HorizontalMap, Hsla, ImageId, InputHandler, InputPreference, IsZero,
+    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutDirection,
+    LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Remap, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, Tiling,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, device_pixel_near, point, prelude::*, px, rems, size,
+    transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -882,6 +884,7 @@ impl Hitbox {
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
+        let position = window.outside().point(position);
         let hit_test = window.rendered_frame.hit_test(position);
         hit_test
             .ids
@@ -972,7 +975,9 @@ impl TooltipId {
             .as_ref()
             .is_some_and(|tooltip_bounds| {
                 tooltip_bounds.id == *self
-                    && tooltip_bounds.bounds.contains(&window.mouse_position())
+                    && tooltip_bounds
+                        .bounds
+                        .contains(&window.mouse_position_outside())
             })
     }
 }
@@ -1048,6 +1053,7 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+    map: HorizontalMap,
 }
 
 pub(crate) struct Frame {
@@ -1561,6 +1567,15 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
+    /// The direction to draw the next frame in.
+    layout_direction: LayoutDirection,
+    /// Where the coordinates of the elements of the drawn frame are in the window.
+    window_map: HorizontalMap,
+    /// The map in use now: `window_map`, or that of the left-to-right part being drawn or called.
+    map: HorizontalMap,
+    /// Whether what is being measured is in a left-to-right part, whose map is known once it has its place.
+    measuring_left_to_right: bool,
+    /// In the coordinates of `window_map`.
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
@@ -2766,6 +2781,10 @@ impl Window {
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
             mouse_position,
+            layout_direction: LayoutDirection::default(),
+            window_map: HorizontalMap::default(),
+            map: HorizontalMap::default(),
+            measuring_left_to_right: false,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -3163,7 +3182,8 @@ impl Window {
     /// Start an interactive window resize operation if this window is resizable.
     pub fn start_window_resize(&self, edge: ResizeEdge) {
         if self.is_resizable {
-            self.platform_window.start_window_resize(edge);
+            self.platform_window
+                .start_window_resize(self.map.resize_edge(edge));
         }
     }
 
@@ -3174,7 +3194,12 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        self.platform_window.set_input_region(region);
+        if self.map == HorizontalMap::default() {
+            return self.platform_window.set_input_region(region);
+        }
+        let region: Option<Vec<_>> =
+            region.map(|bounds| bounds.iter().map(|bounds| self.placed(*bounds)).collect());
+        self.platform_window.set_input_region(region.as_deref());
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -3462,7 +3487,9 @@ impl Window {
         }
         self.viewport_size = self.platform_window.content_size();
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self
+            .window_map
+            .point_back(self.platform_window.mouse_position());
 
         self.refresh();
 
@@ -3619,13 +3646,14 @@ impl Window {
         self.viewport_size
     }
 
-    /// Returns the platform's visible viewport in window-local logical pixels.
+    /// Returns the platform's visible viewport in window-local logical pixels, in the coordinates of the elements.
     ///
     /// Unlike `viewport_size`, this can shrink or move when the keyboard opens.
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        self.map
+            .bounds_back(self.platform_window.visual_viewport_bounds())
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3640,7 +3668,10 @@ impl Window {
         let right = (viewport.width - insets.right.max(Pixels::ZERO)).max(left);
         let bottom = (viewport.height - insets.bottom.max(Pixels::ZERO)).max(top);
         let safe_bounds = Bounds::from_corners(point(left, top), point(right, bottom));
-        let mut visible = safe_bounds.intersect(&self.visual_viewport_bounds());
+        let mut visible = self
+            .map
+            .bounds_back(safe_bounds)
+            .intersect(&self.visual_viewport_bounds());
         visible.size.width = visible.size.width.max(Pixels::ZERO);
         visible.size.height = visible.size.height.max(Pixels::ZERO);
         visible
@@ -3686,7 +3717,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(self.map.point(position))
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3715,7 +3747,16 @@ impl Window {
 
     /// Returns whether the title bar window controls need to be rendered by the application (Wayland and X11)
     pub fn window_decorations(&self) -> Decorations {
-        self.platform_window.window_decorations()
+        match self.platform_window.window_decorations() {
+            Decorations::Client { tiling } if self.is_mirrored() => Decorations::Client {
+                tiling: Tiling {
+                    left: tiling.right,
+                    right: tiling.left,
+                    ..tiling
+                },
+            },
+            decorations => decorations,
+        }
     }
 
     /// Returns whether this window is resizable.
@@ -3932,6 +3973,10 @@ impl Window {
         width: Pixels,
         style: &UnderlineStyle,
     ) -> Bounds<ScaledPixels> {
+        let origin = self
+            .map
+            .bounds(Bounds::new(origin, size(width, px(0.))))
+            .origin;
         let scale_factor = self.scale_factor();
         let thickness = self.snap_stroke(style.thickness);
         let height = if style.wavy {
@@ -4019,6 +4064,7 @@ impl Window {
 
     #[inline]
     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+        let bounds = self.map.bounds(bounds);
         let scale_factor = self.scale_factor();
         let left = round_to_device_pixel(bounds.left().0, scale_factor);
         let top = round_to_device_pixel(bounds.top().0, scale_factor);
@@ -4044,6 +4090,7 @@ impl Window {
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+        let bounds = self.map.bounds(bounds);
         let scale_factor = self.scale_factor();
         let left = floor_to_device_pixel(bounds.left().0, scale_factor);
         let top = floor_to_device_pixel(bounds.top().0, scale_factor);
@@ -4122,7 +4169,154 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
+        self.mouse_position_in(self.map)
+    }
+
+    /// The position of the mouse in the coordinates of `map`, for closures that are called when
+    /// another part of the window, or none, is being drawn.
+    pub(crate) fn mouse_position_in(&self, map: HorizontalMap) -> Point<Pixels> {
+        Remap {
+            from: self.window_map,
+            to: map,
+        }
+        .point(self.mouse_position)
+    }
+
+    /// The position of the mouse in the coordinates of what is outside of every left-to-right part.
+    pub(crate) fn mouse_position_outside(&self) -> Point<Pixels> {
         self.mouse_position
+    }
+
+    /// Sets the side that the content of this window starts from.
+    ///
+    /// In a right-to-left window everything is laid out as it is in a left-to-right one and then flipped from side
+    /// to side: elements keep working in coordinates that start at the left, and those coordinates, the positions of
+    /// mouse events included, are flipped on the way to and from the screen. Text, images and icons are not mirrored
+    /// themselves; an icon that points along the line, such as an arrow back, has to be replaced by the opposite one.
+    ///
+    /// What belongs to the window itself stays where the platform puts it, such as the traffic lights on macOS and
+    /// [`Self::insets`].
+    ///
+    /// The direction changes from the next frame.
+    pub fn set_layout_direction(&mut self, direction: LayoutDirection) {
+        if self.layout_direction == direction {
+            return;
+        }
+        self.layout_direction = direction;
+        if self.invalidator.not_drawing() {
+            self.refresh();
+        } else {
+            self.on_next_frame(|window, _| window.refresh());
+        }
+    }
+
+    /// The side that the content being drawn starts from: that of the window, or
+    /// [`LayoutDirection::LeftToRight`] inside of [`Self::with_left_to_right`].
+    pub fn layout_direction(&self) -> LayoutDirection {
+        if self.map == self.window_map && !self.measuring_left_to_right {
+            self.layout_direction
+        } else {
+            LayoutDirection::LeftToRight
+        }
+    }
+
+    /// Calls `f`, which measures or builds elements for a left-to-right part.
+    pub(crate) fn measured_left_to_right<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = mem::replace(&mut self.measuring_left_to_right, true);
+        let result = f(self);
+        self.measuring_left_to_right = outer;
+        result
+    }
+
+    /// Draws a part of a right-to-left window from left to right.
+    ///
+    /// `bounds` is the box of the part. It stays in its place in the window, and what `f` draws in it runs from left
+    /// to right, with the same coordinates as `bounds`. In a left-to-right window this only calls `f`.
+    ///
+    /// Use it in both prepaint and paint, with the same bounds. For an element, see
+    /// [`left_to_right`](crate::left_to_right).
+    pub fn with_left_to_right<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if !self.map.is_mirrored() {
+            return f(self);
+        }
+        let left = device_pixel_near(self.map.bounds(bounds).left(), self.scale_factor());
+        let map = HorizontalMap::left_to_right_at(bounds.left(), left);
+        let content_mask = self.content_mask();
+        let outer = mem::replace(&mut self.map, map);
+        let inward = Remap {
+            from: outer,
+            to: map,
+        };
+        self.content_mask_stack.push(ContentMask {
+            bounds: inward.bounds(content_mask.bounds),
+        });
+        self.requested_autoscroll = self
+            .requested_autoscroll
+            .map(|bounds| inward.bounds(bounds));
+        let result = f(self);
+        let outward = Remap {
+            from: map,
+            to: outer,
+        };
+        self.requested_autoscroll = self
+            .requested_autoscroll
+            .map(|bounds| outward.bounds(bounds));
+        self.content_mask_stack.pop();
+        self.map = outer;
+        result
+    }
+
+    /// Whether what is being drawn is flipped from side to side.
+    #[inline]
+    pub(crate) fn is_mirrored(&self) -> bool {
+        self.map.is_mirrored()
+    }
+
+    /// Where the coordinates in use are in the window. They change inside of a left-to-right part of a right-to-left
+    /// window.
+    #[inline]
+    pub fn horizontal_map(&self) -> HorizontalMap {
+        self.map
+    }
+
+    /// Where the coordinates are that are in use outside of every left-to-right part.
+    #[inline]
+    pub fn outer_horizontal_map(&self) -> HorizontalMap {
+        self.window_map
+    }
+
+    /// The place in the window of bounds in the coordinates of the elements.
+    #[inline]
+    pub(crate) fn placed(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        self.map.bounds(bounds)
+    }
+
+    /// The whole window, in the coordinates in use: what is placed by hand stays in the window within these bounds,
+    /// inside of a left-to-right part too, where [`Self::viewport_size`] alone does not tell where they start.
+    #[inline]
+    pub fn layout_viewport(&self) -> Bounds<Pixels> {
+        self.map
+            .bounds_back(Bounds::new(Point::default(), self.viewport_size))
+    }
+
+    /// From the coordinates in use to those outside of every left-to-right part.
+    fn outside(&self) -> Remap {
+        Remap {
+            from: self.map,
+            to: self.window_map,
+        }
+    }
+
+    /// Takes the direction and the width that the frame about to be drawn has.
+    fn apply_layout_direction(&mut self) {
+        let map = HorizontalMap::of_window(self.layout_direction, self.viewport_size.width);
+        self.mouse_position = self.mouse_position_in(map);
+        self.window_map = map;
+        self.map = map;
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -4453,6 +4647,7 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
+        self.apply_layout_direction();
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -4699,6 +4894,7 @@ impl Window {
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
+                self.map = self.next_frame.deferred_draws[deferred_draw_ix].map;
                 if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
@@ -4725,6 +4921,7 @@ impl Window {
                     );
                     self.reuse_prepaint(prepaint_range);
                 }
+                self.map = self.window_map;
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
                     prepaint_start..prepaint_end;
@@ -4757,6 +4954,7 @@ impl Window {
 
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
+            self.map = deferred_draw.map;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
@@ -4771,6 +4969,7 @@ impl Window {
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
             }
+            self.map = self.window_map;
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
         }
@@ -4844,6 +5043,7 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
+                    map: deferred_draw.map,
                 }),
         );
     }
@@ -4937,7 +5137,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
-            style,
+            style: self.map.cursor_style(style),
         });
     }
 
@@ -4949,7 +5149,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
-            style,
+            style: self.map.cursor_style(style),
         })
     }
 
@@ -5123,10 +5323,7 @@ impl Window {
             .last()
             .cloned()
             .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+                bounds: self.layout_viewport(),
             })
     }
 
@@ -5332,6 +5529,7 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
+            map: self.map,
         });
     }
 
@@ -5365,6 +5563,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let corner_radii = self.map.corners(corner_radii);
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
@@ -5405,6 +5604,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let corner_radii = self.map.corners(corner_radii);
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
@@ -5495,14 +5695,17 @@ impl Window {
 
         let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+        let snapped_border_widths = self.snap_border_widths(self.map.edges(quad.border_widths));
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
+            background: self.map.background(quad.background).opacity(opacity),
             border_color: quad.border_color.opacity(opacity),
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            corner_radii: self
+                .map
+                .corners(quad.corner_radii)
+                .scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
         };
@@ -5606,11 +5809,13 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let content_mask = ContentMask {
+            bounds: self.placed(self.content_mask().bounds),
+        };
         let opacity = self.element_opacity();
-        let color: Background = color.into();
+        let color = self.map.background(color.into());
         self.next_frame.scene.insert_primitive(PaintedPath::new(
-            path,
+            path.placed(self.map),
             scale_factor,
             content_mask,
             color.opacity(opacity),
@@ -5642,6 +5847,10 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let origin = self
+            .map
+            .bounds(Bounds::new(origin, size(width, px(0.))))
+            .origin;
         let scale_factor = self.scale_factor();
         let height = style.thickness;
         let bounds = Bounds {
@@ -5681,7 +5890,9 @@ impl Window {
 
         let element_opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = self
+            .placed_glyph(origin, font_id, glyph_id, font_size)
+            .scale(scale_factor);
 
         let quantized_origin = Point::new(
             round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
@@ -5742,6 +5953,25 @@ impl Window {
         Ok(())
     }
 
+    /// Where to draw a glyph whose box starts at `origin` for the elements.
+    fn placed_glyph(
+        &self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> Point<Pixels> {
+        let mut x = self.map.x(origin.x);
+        if self.map.is_mirrored()
+            && let Ok(advance) = self
+                .text_system()
+                .glyph_advance(font_id, font_size, glyph_id)
+        {
+            x -= advance.width;
+        }
+        point(x, origin.y)
+    }
+
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
         // Checked first because it's cheap, while some platforms lock the window to read its
         // background appearance, and this runs for every glyph.
@@ -5781,7 +6011,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let glyph_origin = origin.scale(scale_factor);
+        let glyph_origin = self
+            .placed_glyph(origin, font_id, glyph_id, font_size)
+            .scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
             font_id,
@@ -5849,7 +6081,11 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        let transformation =
+            self.map
+                .transformation(transformation, bounds.center(), self.scale_factor());
         let bounds = self.snap_bounds(bounds);
+        let animation = animation.map(|animation| animation.placed(self.map));
 
         let params = RenderSvgParams {
             path,
@@ -5972,6 +6208,9 @@ impl Window {
         let sub_tile = if visible_bounds == image_bounds {
             tile
         } else {
+            // What is cut off is a side of the screen.
+            let visible_bounds = self.placed(visible_bounds);
+            let image_bounds = self.placed(image_bounds);
             let x_offset_ratio =
                 (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
             let y_offset_ratio =
@@ -6010,7 +6249,9 @@ impl Window {
         };
 
         let content_mask = self.snapped_content_mask();
-        let corner_radii = corner_radii
+        let corner_radii = self
+            .map
+            .corners(corner_radii)
             .clamp_radii_for_quad_size(visible_bounds.size)
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
@@ -6293,7 +6534,14 @@ impl Window {
             content_mask,
             behavior,
         };
-        self.next_frame.hitboxes.push(hitbox.clone());
+        let outside = self.outside();
+        self.next_frame.hitboxes.push(Hitbox {
+            bounds: outside.bounds(bounds),
+            content_mask: ContentMask {
+                bounds: outside.bounds(content_mask.bounds),
+            },
+            ..hitbox
+        });
         hitbox
     }
 
@@ -6388,7 +6636,9 @@ impl Window {
         if focus_handle.is_focused(self) {
             let cx = self.to_async(cx);
             self.next_frame.input_handlers.push(Some(
-                PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
+                PlatformInputHandler::new(cx, Box::new(input_handler))
+                    .with_focus(focus_handle.id)
+                    .placed(self.map),
             ));
         }
     }
@@ -6446,10 +6696,26 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let map = self.map;
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                if let Some(event) = event.downcast_ref() {
-                    listener(event, phase, window, cx)
+                let Some(event) = event.downcast_ref::<Event>() else {
+                    return;
+                };
+                if map == window.map {
+                    return listener(event, phase, window, cx);
+                }
+                let inward = Remap {
+                    from: window.map,
+                    to: map,
+                };
+                let Some(input) = inward.mouse_event(event) else {
+                    return;
+                };
+                if let Some(event) = input.mouse_event().and_then(|event| event.downcast_ref()) {
+                    let outer = mem::replace(&mut window.map, map);
+                    listener(event, phase, window, cx);
+                    window.map = outer;
                 }
             },
         )));
@@ -6552,6 +6818,7 @@ impl Window {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx
                 .active_drag_cursor_style()
+                .map(|style| self.window_map.cursor_style(style))
                 .or_else(|| self.rendered_frame.cursor_style(self))
                 .unwrap_or(CursorStyle::Arrow);
             cx.platform.set_cursor_style(style);
@@ -6603,6 +6870,11 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        let event = Remap {
+            from: HorizontalMap::default(),
+            to: self.window_map,
+        }
+        .input(event);
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();

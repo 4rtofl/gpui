@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
@@ -5,9 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId,
+    HorizontalMap, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -123,7 +124,11 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = animation.map.transformation(
+                pose.into_matrix(animation.center, animation.scale_factor),
+                animation.center,
+                animation.scale_factor,
+            );
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -1099,6 +1104,7 @@ pub(crate) struct SpriteAnimation {
     transformation: TimedTransformation,
     center: Point<Pixels>,
     scale_factor: f32,
+    map: HorizontalMap,
     base_color: Hsla,
     sprite_index: usize,
 }
@@ -1113,9 +1119,14 @@ impl SpriteAnimation {
             transformation,
             center,
             scale_factor,
+            map: HorizontalMap::default(),
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
         }
+    }
+
+    pub(crate) fn placed(self, map: HorizontalMap) -> Self {
+        Self { map, ..self }
     }
 }
 

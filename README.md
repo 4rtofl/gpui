@@ -1,3 +1,5 @@
+> **This is a fork of [zed-industries/gpui](https://github.com/zed-industries/gpui) 0.3.0** by 4rtofl, with support for right-to-left languages. [FORK.md](FORK.md) lists what it changes.
+
 # GPUI
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)

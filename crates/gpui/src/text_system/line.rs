@@ -1,7 +1,9 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    App, Bounds, DevicePixels, Half, Hsla, LayoutDirection, LineLayout, Pixels, Point,
+    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle,
+    VisualRow, Window, WrapBoundary, WrappedLineLayout, black, fill, point, px, size,
+    underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -144,6 +146,7 @@ impl ShapedLine {
         paint_line(
             origin,
             &self.layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -170,6 +173,7 @@ impl ShapedLine {
         paint_line_background(
             origin,
             &self.layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -398,6 +402,7 @@ impl LineLayout {
         paint_line(
             origin,
             self,
+            "",
             line_height,
             align,
             align_width,
@@ -429,6 +434,7 @@ impl LineLayout {
         paint_line_background(
             origin,
             self,
+            "",
             line_height,
             align,
             align_width,
@@ -456,6 +462,178 @@ impl WrappedLine {
         self.layout.len()
     }
 
+    /// The rows with their boxes, from the top left of the line.
+    fn placed_rows(
+        &self,
+        line_height: Pixels,
+        mirrored: bool,
+    ) -> Vec<(VisualRow<'_>, Bounds<Pixels>)> {
+        self.aligned_rows(line_height, TextAlign::Left, None, mirrored)
+    }
+
+    /// [`Self::placed_rows`] in a box `align_width` wide.
+    fn aligned_rows(
+        &self,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+        mirrored: bool,
+    ) -> Vec<(VisualRow<'_>, Bounds<Pixels>)> {
+        placed_rows(
+            &self.layout.unwrapped_layout,
+            &self.text,
+            &self.wrap_boundaries,
+            Point::default(),
+            line_height,
+            align,
+            align_width,
+            mirrored,
+        )
+    }
+
+    /// [`WrappedLineLayout::index_for_position`] in a mirrored window, where `position` is from the
+    /// top right of the line.
+    pub(crate) fn mirrored_index_for_position(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+    ) -> Result<usize, usize> {
+        let rows = self.placed_rows(line_height, true);
+        let ix = (position.y / line_height) as usize;
+        let (row, bounds) = rows.get(ix).ok_or(0usize)?;
+        row.index_at(bounds.right() - position.x)
+    }
+
+    /// [`WrappedLineLayout::position_for_index`] in a mirrored window, from the top right of the
+    /// line.
+    pub(crate) fn mirrored_position_for_index(
+        &self,
+        index: usize,
+        line_height: Pixels,
+    ) -> Option<Point<Pixels>> {
+        let rows = self.placed_rows(line_height, true);
+        let (row, bounds) = rows.iter().find(|(row, _)| index <= row.range.end)?;
+        Some(point(bounds.right() - row.caret_x(index), bounds.top()))
+    }
+
+    /// Where the caret goes before the character at `index`, from where the line starts in a part
+    /// of the window that `direction` is the direction of: its top left, or its top right.
+    ///
+    /// The end of a row is where the next one starts, and the caret is at the former.
+    pub fn caret_position(
+        &self,
+        index: usize,
+        line_height: Pixels,
+        direction: LayoutDirection,
+    ) -> Option<Point<Pixels>> {
+        match direction {
+            LayoutDirection::LeftToRight => self.position_for_index(index, line_height),
+            LayoutDirection::RightToLeft => self.mirrored_position_for_index(index, line_height),
+        }
+    }
+
+    /// [`Self::caret_position`] on the row `row`, which holds `index` or ends at it.
+    pub fn caret_position_in_row(
+        &self,
+        row: usize,
+        index: usize,
+        line_height: Pixels,
+        direction: LayoutDirection,
+    ) -> Option<Point<Pixels>> {
+        let mirrored = direction == LayoutDirection::RightToLeft;
+        let rows = self.placed_rows(line_height, mirrored);
+        let (row, bounds) = rows.get(row)?;
+        let x = row.caret_x(index);
+        let x = if mirrored {
+            bounds.right() - x
+        } else {
+            bounds.left() + x
+        };
+        Some(point(x, bounds.top()))
+    }
+
+    /// The index whose caret is closest to `position` on its row, from where the line starts as in
+    /// [`Self::caret_position`].
+    pub fn closest_caret_index(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        direction: LayoutDirection,
+    ) -> usize {
+        if direction == LayoutDirection::LeftToRight && self.is_left_to_right() {
+            return self
+                .closest_index_for_position(position, line_height)
+                .unwrap_or_else(|index| index);
+        }
+        let mirrored = direction == LayoutDirection::RightToLeft;
+        self.aligned_closest_caret_index(position, line_height, TextAlign::Left, None, mirrored)
+            .0
+    }
+
+    /// [`Self::closest_caret_index`] of a line aligned in a box `align_width` wide, and whether it
+    /// is at the end of a row that the line goes on from.
+    pub(crate) fn aligned_closest_caret_index(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+        mirrored: bool,
+    ) -> (usize, bool) {
+        let rows = self.aligned_rows(line_height, align, align_width, mirrored);
+        let last = rows.len().saturating_sub(1);
+        let ix = ((position.y / line_height).max(0.) as usize).min(last);
+        let Some((row, bounds)) = rows.get(ix) else {
+            return (0, false);
+        };
+        let index = row.closest_caret_index(if mirrored {
+            bounds.right() - position.x
+        } else {
+            position.x - bounds.left()
+        });
+        (index, ix < last && index == row.range.end)
+    }
+
+    /// The boxes that the characters in `range` take, one or more on each row, from where the line
+    /// starts as in [`Self::caret_position`].
+    pub fn bounds_for_range(
+        &self,
+        range: Range<usize>,
+        line_height: Pixels,
+        direction: LayoutDirection,
+    ) -> Vec<Bounds<Pixels>> {
+        let mirrored = direction == LayoutDirection::RightToLeft;
+        self.aligned_bounds_for_range(range, line_height, TextAlign::Left, None, mirrored)
+    }
+
+    /// [`Self::bounds_for_range`] of a line aligned in a box `align_width` wide.
+    pub(crate) fn aligned_bounds_for_range(
+        &self,
+        range: Range<usize>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+        mirrored: bool,
+    ) -> Vec<Bounds<Pixels>> {
+        self.aligned_rows(line_height, align, align_width, mirrored)
+            .iter()
+            .filter(|(row, _)| range.start < row.range.end && row.range.start < range.end)
+            .flat_map(|(row, bounds)| {
+                row.spans(&range).into_iter().map(|span| {
+                    let start = if mirrored {
+                        bounds.right() - span.end
+                    } else {
+                        bounds.left() + span.start
+                    };
+                    Bounds::new(
+                        point(start, bounds.top()),
+                        size(span.end - span.start, line_height),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Paint this line of text to the window.
     pub fn paint(
         &self,
@@ -474,6 +652,7 @@ impl WrappedLine {
         paint_line(
             origin,
             &self.layout.unwrapped_layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -507,6 +686,7 @@ impl WrappedLine {
         paint_line_background(
             origin,
             &self.layout.unwrapped_layout,
+            &self.text,
             line_height,
             align,
             align_width,
@@ -522,6 +702,7 @@ impl WrappedLine {
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -536,6 +717,33 @@ fn paint_line(
         &mut Window,
     ),
 ) -> Result<()> {
+    if paints_by_row(layout, window) {
+        let rows = placed_rows(
+            layout,
+            text,
+            wrap_boundaries,
+            origin,
+            line_height,
+            align,
+            align_width,
+            window.is_mirrored(),
+        );
+        return window.paint_layer(|window| {
+            for (row, bounds) in &rows {
+                window.with_left_to_right(*bounds, |window| {
+                    paint_row(
+                        row,
+                        *bounds,
+                        layout,
+                        decoration_runs,
+                        window,
+                        paint_underline,
+                    )
+                })?;
+            }
+            Ok(())
+        });
+    }
     window.paint_layer(|window| {
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
@@ -795,6 +1003,7 @@ fn has_background(decoration_runs: &[DecorationRun]) -> bool {
 fn paint_line_background(
     origin: Point<Pixels>,
     layout: &LineLayout,
+    text: &str,
     line_height: Pixels,
     align: TextAlign,
     align_width: Option<Pixels>,
@@ -802,6 +1011,26 @@ fn paint_line_background(
     wrap_boundaries: &[WrapBoundary],
     window: &mut Window,
 ) -> Result<()> {
+    if paints_by_row(layout, window) {
+        let rows = placed_rows(
+            layout,
+            text,
+            wrap_boundaries,
+            origin,
+            line_height,
+            align,
+            align_width,
+            window.is_mirrored(),
+        );
+        window.paint_layer(|window| {
+            for (row, bounds) in &rows {
+                window.with_left_to_right(*bounds, |window| {
+                    paint_row_background(row, *bounds, decoration_runs, window);
+                });
+            }
+        });
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
@@ -935,6 +1164,192 @@ fn paint_line_background(
 
         Ok(())
     })
+}
+
+/// Whether a line needs its rows painted one by one, with the decoration of each glyph looked up
+/// by its index. Otherwise the glyphs go through the text from its start to its end, and so do the
+/// decorations.
+fn paints_by_row(layout: &LineLayout, window: &Window) -> bool {
+    window.is_mirrored() || !layout.is_byte_ordered()
+}
+
+/// The rows of a line with the boxes that hold them.
+///
+/// In a mirrored window a row starts at the right of the screen, so the white space that ends a
+/// left-to-right row would push its text to the right. It is left out of the box, past its end.
+fn placed_rows<'a>(
+    layout: &'a LineLayout,
+    text: &'a str,
+    wrap_boundaries: &[WrapBoundary],
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    align_width: Option<Pixels>,
+    mirrored: bool,
+) -> Vec<(VisualRow<'a>, Bounds<Pixels>)> {
+    let align_width = align_width.unwrap_or(layout.width);
+    layout
+        .visual_rows(text, wrap_boundaries)
+        .into_iter()
+        .enumerate()
+        .map(|(ix, row)| {
+            let width = if mirrored {
+                row.width_without_trailing_space(text)
+            } else {
+                row.width()
+            };
+            let x = match align {
+                TextAlign::Left => origin.x,
+                TextAlign::Center => (origin.x * 2.0 + align_width - width) / 2.0,
+                TextAlign::Right => origin.x + align_width - width,
+            };
+            let origin = point(x, origin.y + line_height * ix as f32);
+            (row, Bounds::new(origin, size(width, line_height)))
+        })
+        .collect()
+}
+
+/// The parts of a row that have the same decoration, from left to right.
+fn decorated_spans<'a>(
+    row: &VisualRow,
+    decoration_runs: &'a [DecorationRun],
+) -> Vec<(Range<Pixels>, &'a DecorationRun, Range<usize>)> {
+    let mut runs = Vec::with_capacity(decoration_runs.len());
+    let mut end = 0;
+    for run in decoration_runs {
+        let start = end;
+        end += run.len as usize;
+        runs.push((run, start..end));
+    }
+    let mut spans: Vec<(Range<Pixels>, &DecorationRun, Range<usize>)> = Vec::new();
+    for cluster in row.clusters() {
+        let Some((run, range)) =
+            runs.get(runs.partition_point(|(_, range)| range.end <= cluster.index))
+        else {
+            continue;
+        };
+        match spans.last_mut() {
+            Some((x, _, of)) if of == range && x.end == cluster.left => x.end = cluster.right,
+            _ => spans.push((cluster.left..cluster.right, run, range.clone())),
+        }
+    }
+    spans.retain(|(x, _, _)| x.start < x.end);
+    spans
+}
+
+/// Joins the spans that have the same `style`, as underlines go on from one run to the next.
+fn joined_spans<T: PartialEq>(
+    spans: &[(Range<Pixels>, &DecorationRun, Range<usize>)],
+    style: impl Fn(&DecorationRun) -> Option<T>,
+) -> Vec<(Range<Pixels>, T, Range<usize>)> {
+    let mut joined: Vec<(Range<Pixels>, T, Range<usize>)> = Vec::new();
+    for (x, run, range) in spans {
+        let Some(style) = style(run) else {
+            continue;
+        };
+        match joined.last_mut() {
+            Some((of, last, bytes)) if of.end == x.start && *last == style => {
+                of.end = x.end;
+                bytes.start = bytes.start.min(range.start);
+                bytes.end = bytes.end.max(range.end);
+            }
+            _ => joined.push((x.clone(), style, range.clone())),
+        }
+    }
+    joined
+}
+
+fn paint_row(
+    row: &VisualRow,
+    bounds: Bounds<Pixels>,
+    layout: &LineLayout,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+    paint_underline: &mut dyn FnMut(
+        Range<usize>,
+        Point<Pixels>,
+        Pixels,
+        &UnderlineStyle,
+        &mut Window,
+    ),
+) -> Result<()> {
+    let Bounds { origin, size } = bounds;
+    let padding_top = (size.height - layout.ascent - layout.descent) / 2.;
+    let baseline = padding_top + layout.ascent;
+    let underline_y = underline_y_offset(size.height, layout.ascent, layout.descent);
+    let strikethrough_y = ((layout.ascent * 0.5) + baseline) * 0.5;
+    let spans = decorated_spans(row, decoration_runs);
+
+    let underlines = joined_spans(&spans, |run| {
+        run.underline.map(|underline| UnderlineStyle {
+            color: Some(underline.color.unwrap_or(run.color)),
+            ..underline
+        })
+    });
+    for (x, style, range) in underlines {
+        let start = point(origin.x + x.start, origin.y + underline_y);
+        paint_underline(range, start, x.end - x.start, &style, window);
+    }
+    let strikethroughs = joined_spans(&spans, |run| {
+        run.strikethrough.map(|strikethrough| StrikethroughStyle {
+            color: Some(strikethrough.color.unwrap_or(run.color)),
+            ..strikethrough
+        })
+    });
+    for (x, style, _) in strikethroughs {
+        let start = point(origin.x + x.start, origin.y + strikethrough_y);
+        window.paint_strikethrough(start, x.end - x.start, &style);
+    }
+
+    let mut run_ends = Vec::with_capacity(decoration_runs.len());
+    let mut end = 0;
+    for run in decoration_runs {
+        end += run.len as usize;
+        run_ends.push(end);
+    }
+    let text_system = window.text_system().clone();
+    let content_mask = window.content_mask().bounds;
+    let mut last_font = None;
+    let mut max_glyph_size = Default::default();
+    for (font_id, x, glyph) in row.glyphs() {
+        if last_font != Some(font_id) {
+            last_font = Some(font_id);
+            max_glyph_size = text_system.bounding_box(font_id, layout.font_size).size;
+        }
+        let glyph_origin = point(origin.x + x, origin.y);
+        if !Bounds::new(glyph_origin, max_glyph_size).intersects(&content_mask) {
+            continue;
+        }
+        let glyph_origin = glyph_origin + point(px(0.), baseline + glyph.position.y);
+        if glyph.is_emoji {
+            window.paint_emoji(glyph_origin, font_id, glyph.id, layout.font_size)?;
+        } else {
+            let run = run_ends
+                .partition_point(|end| *end <= glyph.index)
+                .min(decoration_runs.len().saturating_sub(1));
+            let color = decoration_runs.get(run).map_or(black(), |run| run.color);
+            window.paint_glyph(glyph_origin, font_id, glyph.id, layout.font_size, color)?;
+        }
+    }
+    Ok(())
+}
+
+fn paint_row_background(
+    row: &VisualRow,
+    bounds: Bounds<Pixels>,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+) {
+    let spans = decorated_spans(row, decoration_runs);
+    for (x, color, _) in joined_spans(&spans, |run| run.background_color) {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(bounds.left() + x.start, bounds.top()),
+                size(x.end - x.start, bounds.size.height),
+            ),
+            color,
+        ));
+    }
 }
 
 fn aligned_origin_x(
@@ -1231,6 +1646,61 @@ mod tests {
         });
     }
 
+    /// "ab אבג" displays as "ab גבא", so the decoration of "b א" is in two places.
+    #[test]
+    fn decorations_follow_the_characters_across_directions() {
+        let text = "ab אבג";
+        let glyphs = [0, 1, 2, 7, 5, 3]
+            .iter()
+            .enumerate()
+            .map(|(column, &index)| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(column as f32 * 10.), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(60.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: text.len(),
+        };
+        let run = |len, background_color| DecorationRun {
+            len,
+            color: black(),
+            background_color,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = [run(1, None), run(4, Some(black())), run(4, None)];
+        let rows = layout.visual_rows(text, &[]);
+        let spans = decorated_spans(&rows[0], &runs);
+        let places: Vec<_> = spans
+            .iter()
+            .map(|(x, _, bytes)| (x.clone(), bytes.clone()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (px(0.)..px(10.), 0..1),
+                (px(10.)..px(30.), 1..5),
+                (px(30.)..px(50.), 5..9),
+                (px(50.)..px(60.), 1..5),
+            ]
+        );
+        let backgrounds: Vec<_> = joined_spans(&spans, |run| run.background_color)
+            .into_iter()
+            .map(|(x, _, _)| x)
+            .collect();
+        assert_eq!(backgrounds, [px(10.)..px(30.), px(50.)..px(60.)]);
+    }
+
     #[gpui::test]
     fn test_underline_handler_matches_wrapped_paint(cx: &mut TestAppContext) {
         test_underline_handler_at_scales(cx, |window, cx| {
@@ -1269,6 +1739,7 @@ mod tests {
                             glyph_ix: 2,
                         }]),
                         wrap_width: Some(px(16.)),
+                        right_to_left_text: None,
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
@@ -1283,6 +1754,7 @@ mod tests {
                 paint_line(
                     origin,
                     &wrapped.unwrapped_layout,
+                    &wrapped.text,
                     line_height,
                     TextAlign::Left,
                     Some(px(16.)),

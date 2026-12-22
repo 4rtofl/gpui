@@ -1,8 +1,9 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -273,10 +274,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window)
     }
 
     fn paint(
@@ -339,10 +340,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window)
     }
 
     fn paint(
@@ -557,10 +558,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, window)
     }
 
     fn paint(
@@ -596,6 +597,9 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    /// Whether `bounds` was in a mirrored window, where the text starts at the right of it on the
+    /// screen.
+    mirrored: bool,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -780,6 +784,7 @@ impl TextMeasure {
                 truncate_width,
                 size: Some(size),
                 bounds: None,
+                mirrored: false,
             });
         }
         size
@@ -804,6 +809,7 @@ impl TextLayoutInner {
             truncate_width: self.truncate_width,
             size: self.size,
             bounds: None,
+            mirrored: false,
         }
     }
 }
@@ -855,13 +861,14 @@ impl TextLayout {
         }
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &Window) {
         let mut element_state = self.0.borrow_mut();
         let element_state = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
         element_state.bounds = Some(bounds);
+        element_state.mirrored = window.is_mirrored();
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -951,7 +958,12 @@ impl TextLayout {
                 line_start_ix += line.len() + 1;
             } else {
                 let position_within_line = position - line_origin;
-                match line.index_for_position(position_within_line, line_height) {
+                let index = if element_state.mirrored {
+                    line.mirrored_index_for_position(position_within_line, line_height)
+                } else {
+                    line.index_for_position(position_within_line, line_height)
+                };
+                match index {
                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
                 }
@@ -985,11 +997,99 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                let position = if element_state.mirrored {
+                    line.mirrored_position_for_index(ix_within_line, line_height)
+                } else {
+                    line.position_for_index(ix_within_line, line_height)
+                };
+                return Some(line_origin + position?);
             }
         }
 
         None
+    }
+
+    /// The boxes that the characters in the given byte range take, one or more for each row, in
+    /// text painted with `align`.
+    ///
+    /// Characters that follow each other in the text can be apart on the screen, where text that
+    /// reads from right to left meets text that reads from left to right.
+    pub fn bounds_for_range(&self, range: Range<usize>, align: TextAlign) -> Vec<Bounds<Pixels>> {
+        let element_state = self.0.borrow();
+        let element_state = element_state
+            .as_ref()
+            .expect("measurement has not been performed");
+        let bounds = element_state
+            .bounds
+            .expect("prepaint has not been performed");
+        let line_height = element_state.line_height;
+
+        let mut line_origin = bounds.origin;
+        let mut line_start_ix = 0;
+        let mut boxes = Vec::new();
+        for line in &element_state.lines {
+            if range.end <= line_start_ix {
+                break;
+            }
+            let within_line = range.start.saturating_sub(line_start_ix)..range.end - line_start_ix;
+            boxes.extend(
+                line.aligned_bounds_for_range(
+                    within_line,
+                    line_height,
+                    align,
+                    Some(bounds.size.width),
+                    element_state.mirrored,
+                )
+                .into_iter()
+                .map(|bounds| bounds + line_origin),
+            );
+            line_origin.y += line.size(line_height).height;
+            line_start_ix += line.len() + 1;
+        }
+        boxes
+    }
+
+    /// The index whose caret is closest to `position` in text painted with `align`, on the row at
+    /// its height, or on the first or the last one when it is above or below them. With it, whether
+    /// that is the end of a row that its line goes on from, where the next row starts too.
+    pub fn closest_caret_index(&self, position: Point<Pixels>, align: TextAlign) -> (usize, bool) {
+        let element_state = self.0.borrow();
+        let element_state = element_state
+            .as_ref()
+            .expect("measurement has not been performed");
+        let bounds = element_state
+            .bounds
+            .expect("prepaint has not been performed");
+        let line_height = element_state.line_height;
+
+        let mut line_origin = bounds.origin;
+        let mut line_start_ix = 0;
+        for (ix, line) in element_state.lines.iter().enumerate() {
+            let height = line.size(line_height).height;
+            if position.y >= line_origin.y + height && ix + 1 < element_state.lines.len() {
+                line_origin.y += height;
+                line_start_ix += line.len() + 1;
+                continue;
+            }
+            let (index, at_row_end) = line.aligned_closest_caret_index(
+                position - line_origin,
+                line_height,
+                align,
+                Some(bounds.size.width),
+                element_state.mirrored,
+            );
+            return (line_start_ix + index, at_row_end);
+        }
+        (0, false)
+    }
+
+    /// Whether this layout reads the same way from its start to its end on the screen, so that a
+    /// range of it is one stretch on each row.
+    pub fn is_left_to_right(&self) -> bool {
+        let element_state = self.0.borrow();
+        element_state.as_ref().is_none_or(|state| {
+            !state.mirrored && state.lines.iter().all(|line| line.is_left_to_right())
+        })
     }
 
     /// Retrieve the layout for the line containing the given byte index.
@@ -1312,13 +1412,15 @@ impl Element for InteractiveText {
                 });
 
                 if let Some(tooltip_builder) = self.tooltip_builder.clone() {
+                    // These run outside of the element too.
+                    let map = window.horizontal_map();
                     let active_tooltip = interactive_state.active_tooltip.clone();
                     let build_tooltip = Rc::new({
                         let tooltip_is_hoverable = false;
                         let text_layout = text_layout.clone();
                         move |window: &mut Window, cx: &mut App| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(window.mouse_position_in(map))
                                 .ok()
                                 .and_then(|position| tooltip_builder(position, window, cx))
                                 .map(|view| (view, tooltip_is_hoverable))
@@ -1332,9 +1434,9 @@ impl Element for InteractiveText {
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(window.mouse_position_in(map))
                                 .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
+                                && source_bounds.contains(&window.mouse_position_in(map))
                                 && pending_mouse_down.get().is_none()
                         }
                     });
@@ -1345,7 +1447,7 @@ impl Element for InteractiveText {
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             text_layout
-                                .index_for_position(window.mouse_position())
+                                .index_for_position(window.mouse_position_in(map))
                                 .is_ok()
                                 && hitbox.is_hovered(window)
                                 && pending_mouse_down.get().is_none()

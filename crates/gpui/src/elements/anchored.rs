@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use std::cmp::Ordering;
 
 use smallvec::SmallVec;
@@ -178,10 +179,7 @@ impl Element for Anchored {
             self.offset,
         );
 
-        let limits = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
-        };
+        let limits = window.layout_viewport();
 
         if let Placement::Attached { target, mut corner } = self.placement {
             // Compare against the window edges, not the snap margin, so an element that

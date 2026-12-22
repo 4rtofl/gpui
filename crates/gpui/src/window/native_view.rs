@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use crate::{Action, KeyBinding, KeyDownEvent, PlatformInput};
 use crate::{
     AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
@@ -319,7 +320,9 @@ impl Window {
     /// The native view that a mouse event at this position reaches, which is
     /// the one whose hitbox is hovered there, as [`Hitbox::is_hovered`] has it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
-        let hit_test = self.rendered_frame.hit_test(position);
+        let hit_test = self
+            .rendered_frame
+            .hit_test(self.window_map.point_back(position));
         let hovered = hit_test.ids.get(..hit_test.hover_hitbox_count)?;
         self.rendered_frame
             .scene

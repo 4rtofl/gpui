@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use anyhow::{Error, bail};
 use etagere::euclid::{Point2D, Vector2D};
 use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment};
@@ -8,7 +9,7 @@ use lyon_path::{ArcFlags, Event, Polygon};
 pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
-use crate::{PathCurve, PathTiles, Pixels, Point, point, px};
+use crate::{HorizontalMap, PathCurve, PathTiles, Pixels, Point, point, px};
 use std::sync::Arc;
 
 /// Style of the PathBuilder
@@ -400,6 +401,30 @@ impl Path {
 
     pub(crate) fn even_odd(&self) -> bool {
         self.even_odd
+    }
+
+    /// The path at the places that `map` gives its points.
+    pub(crate) fn placed(self, map: HorizontalMap) -> Self {
+        if map == HorizontalMap::default() {
+            return self;
+        }
+        let place = |p: Point<f32>| point(map.x(px(p.x)).0, p.y);
+        let along = |p: Point<f32>| point(if map.is_mirrored() { -p.x } else { p.x }, p.y);
+        Self {
+            curves: self
+                .curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: place(curve.p0),
+                    p1: place(curve.p1),
+                    a: along(curve.a),
+                    b: along(curve.b),
+                    // A flip from side to side keeps which end of the curve is the upper one.
+                    ..*curve
+                })
+                .collect(),
+            ..self
+        }
     }
 
     /// Bin the curves into tiles in device pixels, for painting at the given

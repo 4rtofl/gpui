@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 mod bidi_wrap;
 mod font_fallbacks;
 mod font_features;
@@ -413,6 +414,17 @@ impl TextSystem {
             / self.units_per_em(font_id) as f32;
 
         Ok(result * font_size)
+    }
+
+    /// The advance of a glyph in the given font and size.
+    pub(crate) fn glyph_advance(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        glyph_id: GlyphId,
+    ) -> Result<Size<Pixels>> {
+        let advance = self.platform_text_system.advance(font_id, glyph_id)?;
+        Ok(advance / self.units_per_em(font_id) as f32 * font_size)
     }
 
     // Consider removing this?
