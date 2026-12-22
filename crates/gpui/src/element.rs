@@ -554,6 +554,7 @@ impl<E: Element> Drawable<E> {
                 }
 
                 window.next_frame.dispatch_tree.set_active_node(node_id);
+                let outer = window.painted_element.replace(bounds);
                 self.element.paint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
@@ -563,6 +564,7 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
+                window.painted_element = outer;
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();

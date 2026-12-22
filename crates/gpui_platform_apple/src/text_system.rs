@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use anyhow::anyhow;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
@@ -707,6 +708,18 @@ impl AppleTextSystemState {
                 });
             }
         }
+        // CoreText hangs the white space that ends a right-to-left line past its left edge, at x < 0, but counts it in the
+        // width. A line starts at x = 0, whatever it starts with.
+        let hang = (runs.first().and_then(|run| run.glyphs.first()))
+            .filter(|glyph| {
+                glyph.position.x < px(0.) && text[glyph.index..].starts_with(char::is_whitespace)
+            })
+            .map(|glyph| glyph.position.x);
+        if let Some(hang) = hang {
+            for run in &mut runs {
+                run.glyphs.translate(0, -hang);
+            }
+        }
         let typographic_bounds = line.get_typographic_bounds();
         LineLayout {
             runs,
@@ -918,6 +931,29 @@ mod tests {
         );
         assert_eq!(layout.len, 6);
         assert!(!layout.runs.is_empty());
+    }
+
+    #[test]
+    fn white_space_that_ends_a_right_to_left_line_is_on_its_left() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for text in [
+            "\u{5e9}\u{5dc} \u{b7} ",
+            "\u{645}\u{62a}\u{635}\u{644} \u{b7} ",
+        ] {
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+            };
+            let layout = fonts.layout_line(text, px(16.), &[run]);
+            let mut glyphs: Vec<_> = (layout.runs.iter().flat_map(|run| &run.glyphs))
+                .map(|glyph| (glyph.position.x, glyph.index))
+                .collect();
+            glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let last = text.len() - 1;
+            assert_eq!(glyphs[0], (px(0.), last), "{glyphs:?} {:?}", layout.width);
+            assert!(glyphs[1].0 > px(0.), "{glyphs:?}");
+        }
     }
 
     #[test]

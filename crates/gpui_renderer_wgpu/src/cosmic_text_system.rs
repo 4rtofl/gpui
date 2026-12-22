@@ -1630,6 +1630,21 @@ mod tests {
     }
 
     #[test]
+    fn white_space_that_ends_a_right_to_left_line_is_on_its_left() -> Result<()> {
+        let text_system = text_system()?;
+        let text = "\u{05d0}\u{05d1} ";
+        let layout = layout_text(&text_system, text)?;
+        let glyphs: Vec<_> = (layout.runs.iter().flat_map(|run| &run.glyphs))
+            .map(|glyph| (glyph.position.x, glyph.index))
+            .collect();
+        assert_eq!(glyphs[0].1, 4, "{glyphs:?}");
+        assert!(glyphs[0].0.abs() < gpui::px(0.01), "{glyphs:?}");
+        assert!(glyphs[1].0 > gpui::px(1.), "{glyphs:?}");
+        assert!(glyphs[2].0 < layout.width, "{glyphs:?}");
+        Ok(())
+    }
+
+    #[test]
     fn layout_line_with_separators_at_line_edges() -> Result<()> {
         let text_system = text_system()?;
 

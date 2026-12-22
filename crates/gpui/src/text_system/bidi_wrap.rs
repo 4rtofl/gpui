@@ -163,7 +163,7 @@ fn rewrap(
     for (row_ix, row) in rows.iter().enumerate() {
         let mut previous_run = None;
         // A row's trailing white space hangs past its edge. Displayed before the row's text, as
-        // in a right-to-left row, it must not push the text away from the row's start.
+        // in a right-to-left row, it must not push the text past the other edge.
         let is_visible = |glyph: &Placed| !is_white_space(text, index_of(glyph));
         let last_visible = row.iter().rposition(|glyph| is_visible(glyph));
         let last_visible_index = row
@@ -171,6 +171,28 @@ fn rewrap(
             .filter(|glyph| is_visible(glyph))
             .map(|glyph| index_of(glyph))
             .max();
+        // In the last row it takes the room left, for the caret to go past a space as it is typed.
+        let mut trailing: Vec<(usize, Pixels)> = row
+            .iter()
+            .map(|glyph| (index_of(glyph), glyph.advance))
+            .filter(|(index, _)| Some(*index) > last_visible_index)
+            .collect();
+        trailing.sort_by_key(|(index, _)| *index);
+        let mut room = if row_ix + 1 == rows.len() {
+            let taken = row.iter().map(|glyph| glyph.advance).sum::<Pixels>()
+                - trailing.iter().map(|(_, advance)| *advance).sum::<Pixels>();
+            wrap_width - taken
+        } else {
+            px(0.)
+        };
+        let last_with_room = trailing
+            .into_iter()
+            .take_while(|(_, advance)| {
+                room -= *advance;
+                room >= px(0.)
+            })
+            .last()
+            .map(|(index, _)| index);
         for (glyph_ix, glyph) in row.iter().enumerate() {
             if previous_run != Some(glyph.run_ix) {
                 if previous_run.is_none() && row_ix > 0 {
@@ -189,7 +211,9 @@ fn rewrap(
             shaped.position.x = x;
             let hangs = last_visible.zip(last_visible_index).is_some_and(
                 |(last_visible, last_visible_index)| {
-                    glyph_ix < last_visible && index_of(glyph) > last_visible_index
+                    glyph_ix < last_visible
+                        && index_of(glyph) > last_visible_index
+                        && Some(index_of(glyph)) > last_with_room
                 },
             );
             if !hangs {
@@ -380,6 +404,31 @@ mod tests {
         // right end, where it is part of the left-to-right run.
         assert_eq!(rows[0][0].position.x, rows[0][1].position.x);
         assert_eq!(rows[1][3].position.x, px(60.));
+    }
+
+    #[test]
+    fn white_space_that_ends_the_last_right_to_left_row_takes_the_room_left() {
+        // "אבג דהו   ": three spaces after the second word, with room for two of them in its row.
+        let text = "אבג דהו   ";
+        let display = [15, 14, 13, 11, 9, 7, 6, 4, 2, 0];
+        let (layout, boundaries) = wrap_in_reading_order(
+            Arc::new(shaped(text, &display, 10.)),
+            display_order_boundaries(),
+            text,
+            Some(px(55.)),
+            None,
+        );
+        assert_eq!(rows(text, &layout, &boundaries), [" גבא", "   והד"]);
+        let rows = row_glyphs(&layout, &boundaries);
+        let xs = |row: usize| -> Vec<f32> {
+            let start = rows[row][0].position.x;
+            rows[row]
+                .iter()
+                .map(|glyph| (glyph.position.x - start).0)
+                .collect()
+        };
+        assert_eq!(xs(0), [0., 0., 10., 20.]);
+        assert_eq!(xs(1), [0., 0., 10., 20., 30., 40.]);
     }
 
     #[test]

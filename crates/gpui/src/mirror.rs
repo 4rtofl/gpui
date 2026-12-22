@@ -9,7 +9,8 @@
 //! for the element.
 //!
 //! Only places are flipped. Glyphs, images and icons are drawn as they are, in the flipped place of the box they
-//! have in the layout.
+//! have in the layout. The glyphs that an element paints one by one, instead of a shaped line, stay in their order
+//! from left to right in the flipped place of the element's box.
 //!
 //! [`Window::with_left_to_right`](crate::Window::with_left_to_right) and [`left_to_right`] turn the flip off for a
 //! part of the window, such as code: the box of that part stays in its flipped place, and what is inside is laid
@@ -444,8 +445,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        Context, InteractiveElement as _, Modifiers, MouseButton, ParentElement as _, Render,
-        Styled as _, TestAppContext, canvas, deferred, div, fill, linear_color_stop,
+        Context, GlyphId, InteractiveElement as _, Modifiers, MouseButton, ParentElement as _,
+        Render, Styled as _, TestAppContext, canvas, deferred, div, fill, linear_color_stop,
         linear_gradient, rgb, size,
     };
 
@@ -692,6 +693,54 @@ mod tests {
                 ("code", point(px(7.), px(3.)))
             ]
         );
+    }
+
+    // As an element with letter spacing does, which places each glyph of a text itself.
+    #[crate::test]
+    fn glyphs_painted_one_by_one_stay_in_order_in_the_box_of_their_element(
+        cx: &mut TestAppContext,
+    ) {
+        struct Spaced(Rc<RefCell<Vec<Pixels>>>);
+
+        impl Render for Spaced {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.0.clone();
+                let font = window.text_system().resolve_font(&crate::font("Lilex"));
+                div()
+                    .size_full()
+                    .flex()
+                    .items_start()
+                    .child(div().w(px(40.)).h(px(20.)))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                *seen.borrow_mut() = [0., 12.]
+                                    .map(|x| {
+                                        let at = bounds.origin + point(px(x), px(10.));
+                                        window.placed_glyph(at, font, GlyphId(1), px(16.)).x
+                                    })
+                                    .to_vec();
+                            },
+                        )
+                        .w(px(24.))
+                        .h(px(20.)),
+                    )
+            }
+        }
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |window, _| {
+                window.set_layout_direction(LayoutDirection::RightToLeft);
+                Spaced(seen)
+            }
+        });
+        cx.simulate_resize(size(px(WIDTH), px(300.)));
+        cx.run_until_parked();
+        // The box takes 336..360.
+        assert_eq!(*seen.borrow(), [px(336.), px(348.)]);
     }
 
     #[crate::test]

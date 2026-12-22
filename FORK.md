@@ -48,6 +48,7 @@ Each source file below says at its top that it was changed. `git diff v0.3.0` sh
 - `crates/gpui/src/view.rs`
 - `crates/gpui/src/window.rs`
 - `crates/gpui/src/window/native_view.rs`
+- `crates/gpui_platform_apple/src/text_system.rs`
 - `crates/gpui_platform_windows/Cargo.toml`
 - `crates/gpui_platform_windows/src/direct_write.rs`
 - `crates/gpui_renderer_wgpu/src/cosmic_text_system.rs`

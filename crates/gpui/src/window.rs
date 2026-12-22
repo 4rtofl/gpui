@@ -1571,6 +1571,8 @@ pub struct Window {
     layout_direction: LayoutDirection,
     /// Where the coordinates of the elements of the drawn frame are in the window.
     window_map: HorizontalMap,
+    /// The box of the element being painted, in the coordinates of `map`.
+    pub(crate) painted_element: Option<Bounds<Pixels>>,
     /// The map in use now: `window_map`, or that of the left-to-right part being drawn or called.
     map: HorizontalMap,
     /// Whether what is being measured is in a left-to-right part, whose map is known once it has its place.
@@ -2783,6 +2785,7 @@ impl Window {
             mouse_position,
             layout_direction: LayoutDirection::default(),
             window_map: HorizontalMap::default(),
+            painted_element: None,
             map: HorizontalMap::default(),
             measuring_left_to_right: false,
             mouse_hit_test: HitTest::default(),
@@ -5954,7 +5957,10 @@ impl Window {
     }
 
     /// Where to draw a glyph whose box starts at `origin` for the elements.
-    fn placed_glyph(
+    ///
+    /// An element that paints the glyphs of a text one by one, instead of a [`ShapedLine`](crate::ShapedLine), has
+    /// placed them in the order they are read in from left to right: they keep it inside of the element's box.
+    pub(crate) fn placed_glyph(
         &self,
         origin: Point<Pixels>,
         font_id: FontId,
@@ -5963,6 +5969,10 @@ impl Window {
     ) -> Point<Pixels> {
         let mut x = self.map.x(origin.x);
         if self.map.is_mirrored()
+            && let Some(element) = self.painted_element
+        {
+            x = self.map.bounds(element).left() + (origin.x - element.left());
+        } else if self.map.is_mirrored()
             && let Ok(advance) = self
                 .text_system()
                 .glyph_advance(font_id, font_size, glyph_id)
