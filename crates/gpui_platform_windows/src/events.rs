@@ -980,9 +980,21 @@ impl WindowsWindowInner {
             return None;
         }
 
-        let callback = self.state.callbacks.hit_test_window_control.take();
-        let drag_area = if let Some(mut callback) = callback {
-            let area = callback();
+        let mut hit_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        let drag_area = if unsafe { ScreenToClient(handle, &mut hit_point) }
+            .ok()
+            .log_err()
+            .is_some()
+            && let Some(mut callback) = self.state.callbacks.hit_test_window_control.take()
+        {
+            let area = callback(logical_point(
+                hit_point.x as f32,
+                hit_point.y as f32,
+                self.state.scale_factor.get(),
+            ));
             self.state
                 .callbacks
                 .hit_test_window_control
