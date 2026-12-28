@@ -274,8 +274,7 @@ pub(crate) struct IosWindowState {
     /// Callback for should close
     should_close_callback: CallbackSlot<Box<dyn FnMut() -> bool>>,
     /// Callback for hit test
-    hit_test_callback:
-        CallbackSlot<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
+    hit_test_callback: CallbackSlot<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
     /// Callback for close
     close_callback: CallbackSlot<Box<dyn FnOnce()>>,
     /// Callback for appearance changes
