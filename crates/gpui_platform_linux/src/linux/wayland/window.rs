@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -2054,7 +2055,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {

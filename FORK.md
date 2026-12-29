@@ -22,6 +22,16 @@ It takes these from pull requests to zed-industries/gpui, whose authors are thos
 | [#453](https://github.com/zed-industries/gpui/pull/453) Wrap right-to-left paragraphs in reading order | Hossein Mohammadi | `efff2cab` |
 | [#433](https://github.com/zed-industries/gpui/pull/433) Carets and selections in right-to-left text | JameelSawafta | reworked in `crates/gpui/src/text_system/line_layout.rs` |
 
+It also has what is on the branch `v0.3.0-touch`, touchscreens on Wayland and Windows:
+
+| Change | By | Commit here |
+| --- | --- | --- |
+| [#446](https://github.com/zed-industries/gpui/pull/446) Touchscreens on Wayland | W4HO | `57b23e95` |
+| [#814](https://github.com/zed-industries/gpui/pull/814) Window controls at the point Windows asks about | Yuichiro Oishi | `322fdeed` |
+| Touchscreens on Windows (`WM_POINTER*`) | Yuichiro Oishi | `fca01dc1` |
+
+In a right-to-left window, that point is flipped as every other one is.
+
 ## Files that differ from `v0.3.0`
 
 Each source file below says at its top that it was changed. `git diff v0.3.0` shows the changes.
@@ -40,6 +50,7 @@ Each source file below says at its top that it was changed. `git diff v0.3.0` sh
 - `crates/gpui/src/path_builder.rs`
 - `crates/gpui/src/platform.rs`
 - `crates/gpui/src/platform/test.rs`
+- `crates/gpui/src/platform/test/window.rs`
 - `crates/gpui/src/scene.rs`
 - `crates/gpui/src/text_system.rs`
 - `crates/gpui/src/text_system/bidi_wrap.rs`
@@ -49,6 +60,17 @@ Each source file below says at its top that it was changed. `git diff v0.3.0` sh
 - `crates/gpui/src/window.rs`
 - `crates/gpui/src/window/native_view.rs`
 - `crates/gpui_platform_apple/src/text_system.rs`
+- `crates/gpui_platform_ios/src/ios/window.rs`
+- `crates/gpui_platform_linux/src/linux/headless/window.rs`
+- `crates/gpui_platform_linux/src/linux/wayland/client.rs`
+- `crates/gpui_platform_linux/src/linux/wayland/window.rs`
+- `crates/gpui_platform_linux/src/linux/x11/window.rs`
+- `crates/gpui_platform_macos/src/window.rs`
+- `crates/gpui_platform_web/src/window.rs`
 - `crates/gpui_platform_windows/Cargo.toml`
 - `crates/gpui_platform_windows/src/direct_write.rs`
+- `crates/gpui_platform_windows/src/events.rs`
+- `crates/gpui_platform_windows/src/gpui_platform_windows.rs`
+- `crates/gpui_platform_windows/src/touch.rs`
+- `crates/gpui_platform_windows/src/window.rs`
 - `crates/gpui_renderer_wgpu/src/cosmic_text_system.rs`

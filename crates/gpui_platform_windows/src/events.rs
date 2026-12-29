@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 
 use anyhow::Context as _;
@@ -110,6 +111,12 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_POINTERDOWN
+            | WM_POINTERUPDATE
+            | WM_POINTERUP
+            | WM_POINTERCAPTURECHANGED
+            | WM_POINTERENTER
+            | WM_POINTERLEAVE => self.handle_pointer_msg(handle, msg, wparam, lparam),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -980,9 +987,21 @@ impl WindowsWindowInner {
             return None;
         }
 
-        let callback = self.state.callbacks.hit_test_window_control.take();
-        let drag_area = if let Some(mut callback) = callback {
-            let area = callback();
+        let mut hit_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        let drag_area = if unsafe { ScreenToClient(handle, &mut hit_point) }
+            .ok()
+            .log_err()
+            .is_some()
+            && let Some(mut callback) = self.state.callbacks.hit_test_window_control.take()
+        {
+            let area = callback(logical_point(
+                hit_point.x as f32,
+                hit_point.y as f32,
+                self.state.scale_factor.get(),
+            ));
             self.state
                 .callbacks
                 .hit_test_window_control

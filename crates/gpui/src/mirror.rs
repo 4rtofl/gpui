@@ -1,3 +1,4 @@
+// Changed by 4rtofl from gpui 0.3.0 (Apache-2.0): see FORK.md.
 // Added by 4rtofl to gpui 0.3.0 (Apache-2.0): see FORK.md.
 //! Laying a window out from right to left.
 //!
@@ -693,6 +694,38 @@ mod tests {
                 ("code", point(px(7.), px(3.)))
             ]
         );
+    }
+
+    struct CloseButton;
+
+    impl Render for CloseButton {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().items_start().child(
+                div()
+                    .id("close")
+                    .window_control_area(crate::WindowControlArea::Close)
+                    .w(px(50.))
+                    .h(px(20.)),
+            )
+        }
+    }
+
+    // The platform asks with a position in the window, before any mouse move to it.
+    #[crate::test]
+    fn the_window_controls_of_a_right_to_left_window_are_where_they_are_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|window, _| {
+            window.set_layout_direction(LayoutDirection::RightToLeft);
+            CloseButton
+        });
+        cx.simulate_resize(size(px(WIDTH), px(300.)));
+        cx.run_until_parked();
+        let handle = cx.update(|window, _| window.window_handle());
+        let window = cx.test_window(handle);
+        let at = |x| window.hit_test_window_control(point(px(x), px(5.)));
+        assert_eq!(at(WIDTH - 5.), Some(crate::WindowControlArea::Close));
+        assert_eq!(at(5.), None);
     }
 
     // As an element with letter spacing does, which places each glyph of a text itself.
