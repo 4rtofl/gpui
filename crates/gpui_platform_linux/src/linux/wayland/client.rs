@@ -395,13 +395,10 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    axis_source: AxisSource,
     pub mouse_location: Option<Point<Pixels>>,
-    continuous_scroll_delta: Option<Point<Pixels>>,
-    discrete_scroll_delta: Option<Point<f32>>,
+    scroll: WaylandScrollState,
     vertical_modifier: f32,
     horizontal_modifier: f32,
-    scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     wl_touch: Option<wl_touch::WlTouch>,
@@ -682,6 +679,248 @@ impl WaylandClientState {
 #[derive(Clone)]
 pub struct WaylandClientStatePtr(Weak<RefCell<WaylandClientState>>);
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollAxes {
+    vertical: bool,
+    horizontal: bool,
+}
+
+impl ScrollAxes {
+    fn set(&mut self, axis: wl_pointer::Axis) {
+        match axis {
+            wl_pointer::Axis::VerticalScroll => self.vertical = true,
+            wl_pointer::Axis::HorizontalScroll => self.horizontal = true,
+            _ => {}
+        }
+    }
+
+    fn clear_all(&mut self, other: Self) {
+        if other.vertical {
+            self.vertical = false;
+        }
+        if other.horizontal {
+            self.horizontal = false;
+        }
+    }
+
+    fn any(self) -> bool {
+        self.vertical || self.horizontal
+    }
+}
+
+/// Accumulates `wl_pointer` scroll events until `wl_pointer::Event::Frame` and derives
+/// `TouchPhase` transitions for `AxisSource::Finger` using `wl_pointer::Event::AxisStop`,
+/// which is the only source guaranteed by the Wayland protocol to emit `AxisStop`.
+#[derive(Default)]
+struct WaylandScrollState {
+    frame_axis_source: Option<AxisSource>,
+    continuous_delta: Option<Point<Pixels>>,
+    discrete_delta: Option<Point<f32>>,
+    active_axes: ScrollAxes,
+    pending_axes: ScrollAxes,
+    stopped_axes: ScrollAxes,
+    event_received: bool,
+}
+
+impl WaylandScrollState {
+    fn on_axis_source(&mut self, source: AxisSource) {
+        self.frame_axis_source = Some(source);
+    }
+
+    fn on_axis(
+        &mut self,
+        raw_axis: wl_pointer::Axis,
+        value: f64,
+        shift: bool,
+        vertical_modifier: f32,
+        horizontal_modifier: f32,
+    ) {
+        let axis = if shift {
+            wl_pointer::Axis::HorizontalScroll
+        } else {
+            raw_axis
+        };
+        let axis_modifier = match axis {
+            wl_pointer::Axis::VerticalScroll => vertical_modifier,
+            wl_pointer::Axis::HorizontalScroll => horizontal_modifier,
+            _ => 1.0,
+        };
+        self.event_received = true;
+        if value != 0.0 {
+            self.pending_axes.set(raw_axis);
+        }
+        let scroll_delta = self.continuous_delta.get_or_insert(point(px(0.0), px(0.0)));
+        let modifier = 3.0;
+        match axis {
+            wl_pointer::Axis::VerticalScroll => {
+                scroll_delta.y += px(value as f32 * modifier * axis_modifier);
+            }
+            wl_pointer::Axis::HorizontalScroll => {
+                scroll_delta.x += px(value as f32 * modifier * axis_modifier);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn on_axis_discrete(
+        &mut self,
+        raw_axis: wl_pointer::Axis,
+        discrete: i32,
+        shift: bool,
+        vertical_modifier: f32,
+        horizontal_modifier: f32,
+    ) {
+        self.event_received = true;
+        let axis = if shift {
+            wl_pointer::Axis::HorizontalScroll
+        } else {
+            raw_axis
+        };
+        let axis_modifier = match axis {
+            wl_pointer::Axis::VerticalScroll => vertical_modifier,
+            wl_pointer::Axis::HorizontalScroll => horizontal_modifier,
+            _ => 1.0,
+        };
+        let scroll_delta = self.discrete_delta.get_or_insert(point(0.0, 0.0));
+        match axis {
+            wl_pointer::Axis::VerticalScroll => {
+                scroll_delta.y += discrete as f32 * axis_modifier * SCROLL_LINES;
+            }
+            wl_pointer::Axis::HorizontalScroll => {
+                scroll_delta.x += discrete as f32 * axis_modifier * SCROLL_LINES;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn on_axis_value120(
+        &mut self,
+        raw_axis: wl_pointer::Axis,
+        value120: i32,
+        shift: bool,
+        vertical_modifier: f32,
+        horizontal_modifier: f32,
+    ) {
+        self.event_received = true;
+        let axis = if shift {
+            wl_pointer::Axis::HorizontalScroll
+        } else {
+            raw_axis
+        };
+        let axis_modifier = match axis {
+            wl_pointer::Axis::VerticalScroll => vertical_modifier,
+            wl_pointer::Axis::HorizontalScroll => horizontal_modifier,
+            _ => unreachable!(),
+        };
+        let scroll_delta = self.discrete_delta.get_or_insert(point(0.0, 0.0));
+        let wheel_percent = value120 as f32 / 120.0;
+        match axis {
+            wl_pointer::Axis::VerticalScroll => {
+                scroll_delta.y += wheel_percent * axis_modifier * SCROLL_LINES;
+            }
+            wl_pointer::Axis::HorizontalScroll => {
+                scroll_delta.x += wheel_percent * axis_modifier * SCROLL_LINES;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn on_axis_stop(&mut self, raw_axis: wl_pointer::Axis) {
+        self.stopped_axes.set(raw_axis);
+        self.event_received = true;
+    }
+
+    fn finish_frame(&mut self) -> SmallVec<[(ScrollDelta, TouchPhase); 2]> {
+        let mut events = SmallVec::new();
+        let source = self.frame_axis_source.take();
+        if !self.event_received {
+            return events;
+        }
+        self.event_received = false;
+
+        let discrete = self.discrete_delta.take();
+        // For mouse wheels, Wayland sends both `Axis` and `AxisDiscrete`/`AxisValue120`;
+        // keep the discrete delta and ignore the paired continuous angle.
+        let continuous = if source == Some(AxisSource::Wheel) || discrete.is_some() {
+            self.continuous_delta.take();
+            None
+        } else {
+            self.continuous_delta.take()
+        };
+        let pending = std::mem::take(&mut self.pending_axes);
+        let stopped = std::mem::take(&mut self.stopped_axes);
+        let was_active = self.active_axes.any();
+
+        if let Some(delta) = continuous {
+            let is_finger = source == Some(AxisSource::Finger);
+            let switched_away =
+                was_active && matches!(source, Some(other) if other != AxisSource::Finger);
+            if switched_away {
+                self.active_axes = ScrollAxes::default();
+                events.push((ScrollDelta::Pixels(Point::default()), TouchPhase::Ended));
+                events.push((ScrollDelta::Pixels(delta), TouchPhase::Moved));
+                return events;
+            }
+
+            let finger_pending = if is_finger {
+                pending
+            } else {
+                ScrollAxes::default()
+            };
+            if finger_pending.vertical {
+                self.active_axes.vertical = true;
+            }
+            if finger_pending.horizontal {
+                self.active_axes.horizontal = true;
+            }
+            self.active_axes.clear_all(stopped);
+
+            if !was_active && !finger_pending.any() {
+                events.push((ScrollDelta::Pixels(delta), TouchPhase::Moved));
+            } else {
+                let ended = !self.active_axes.any();
+                match (!was_active, ended) {
+                    (true, false) => events.push((ScrollDelta::Pixels(delta), TouchPhase::Started)),
+                    (true, true) => {
+                        events.push((ScrollDelta::Pixels(delta), TouchPhase::Started));
+                        events.push((ScrollDelta::Pixels(Point::default()), TouchPhase::Ended));
+                    }
+                    (false, false) => events.push((ScrollDelta::Pixels(delta), TouchPhase::Moved)),
+                    (false, true) => events.push((ScrollDelta::Pixels(delta), TouchPhase::Ended)),
+                }
+            }
+        } else if let Some(delta) = discrete {
+            if was_active {
+                self.active_axes = ScrollAxes::default();
+                events.push((ScrollDelta::Pixels(Point::default()), TouchPhase::Ended));
+            }
+            events.push((ScrollDelta::Lines(delta), TouchPhase::Moved));
+        } else {
+            self.active_axes.clear_all(stopped);
+            if was_active && stopped.any() && !self.active_axes.any() {
+                events.push((ScrollDelta::Pixels(Point::default()), TouchPhase::Ended));
+            }
+        }
+
+        events
+    }
+
+    fn cancel(&mut self) -> Option<(ScrollDelta, TouchPhase)> {
+        self.frame_axis_source = None;
+        self.event_received = false;
+        self.continuous_delta = None;
+        self.discrete_delta = None;
+        self.pending_axes = ScrollAxes::default();
+        self.stopped_axes = ScrollAxes::default();
+        if self.active_axes.any() {
+            self.active_axes = ScrollAxes::default();
+            Some((ScrollDelta::Pixels(Point::default()), TouchPhase::Cancelled))
+        } else {
+            None
+        }
+    }
+}
+
 impl WaylandClientStatePtr {
     pub fn get_client(&self) -> Rc<RefCell<WaylandClientState>> {
         self.0
@@ -912,10 +1151,12 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
-        if let Some(window) = state.mouse_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.mouse_focused_window = Some(window);
+        if let Some(window) = state.mouse_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                state.scroll.cancel();
+            } else {
+                state.mouse_focused_window = Some(window);
+            }
         }
         if let Some(window) = state.keyboard_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1226,11 +1467,8 @@ impl WaylandConnection {
                 platform: false,
             },
             capslock: Capslock { on: false },
-            scroll_event_received: false,
-            axis_source: AxisSource::Wheel,
             mouse_location: None,
-            continuous_scroll_delta: None,
-            discrete_scroll_delta: None,
+            scroll: WaylandScrollState::default(),
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
@@ -2599,6 +2837,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
+                state.scroll.cancel();
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
@@ -2632,10 +2871,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             wl_pointer::Event::Leave { .. } => {
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
+                    let position = state.mouse_location.unwrap();
+                    let modifiers = state.modifiers;
+                    let cancel_scroll = state.scroll.cancel().map(|(delta, touch_phase)| {
+                        PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta,
+                            modifiers,
+                            touch_phase,
+                            source: ScrollSource::Pointer,
+                        })
+                    });
                     let input = PlatformInput::MouseExited(MouseExitEvent {
-                        position: state.mouse_location.unwrap(),
+                        position,
                         pressed_button: state.button_pressed,
-                        modifiers: state.modifiers,
+                        modifiers,
                     });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
@@ -2643,8 +2893,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
+                    if let Some(cancel_scroll) = cancel_scroll {
+                        focused_window.handle_input(cancel_scroll);
+                    }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
+                } else {
+                    state.scroll.cancel();
                 }
             }
             wl_pointer::Event::Motion {
@@ -2800,125 +3055,72 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(axis_source),
             } => {
-                state.axis_source = axis_source;
+                state.scroll.on_axis_source(axis_source);
             }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-                state.scroll_event_received = true;
-                let scroll_delta = state
-                    .continuous_scroll_delta
-                    .get_or_insert(point(px(0.0), px(0.0)));
-                let modifier = 3.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
-                    }
-                    _ => unreachable!(),
-                }
+                let shift = state.modifiers.shift;
+                let vertical_modifier = state.vertical_modifier;
+                let horizontal_modifier = state.horizontal_modifier;
+                state
+                    .scroll
+                    .on_axis(axis, value, shift, vertical_modifier, horizontal_modifier);
+            }
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(axis),
+                ..
+            } => {
+                state.scroll.on_axis_stop(axis);
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
                 discrete,
             } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
-                }
+                let shift = state.modifiers.shift;
+                let vertical_modifier = state.vertical_modifier;
+                let horizontal_modifier = state.horizontal_modifier;
+                state.scroll.on_axis_discrete(
+                    axis,
+                    discrete,
+                    shift,
+                    vertical_modifier,
+                    horizontal_modifier,
+                );
             }
             wl_pointer::Event::AxisValue120 {
                 axis: WEnum::Value(axis),
                 value120,
             } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => unreachable!(),
-                };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                let wheel_percent = value120 as f32 / 120.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
-                }
+                let shift = state.modifiers.shift;
+                let vertical_modifier = state.vertical_modifier;
+                let horizontal_modifier = state.horizontal_modifier;
+                state.scroll.on_axis_value120(
+                    axis,
+                    value120,
+                    shift,
+                    vertical_modifier,
+                    horizontal_modifier,
+                );
             }
             wl_pointer::Event::Frame => {
-                if state.scroll_event_received {
-                    state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
-                    let discrete = state.discrete_scroll_delta.take();
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::Scroll(ScrollEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                                source: ScrollSource::Pointer,
-                            });
-                            drop(state);
-                            window.handle_input(input);
-                        }
-                    } else if let Some(discrete) = discrete
-                        && let Some(window) = state.mouse_focused_window.clone()
-                    {
-                        let input = PlatformInput::Scroll(ScrollEvent {
-                            position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Moved,
+                let scroll_events = state.scroll.finish_frame();
+                if !scroll_events.is_empty()
+                    && let Some(window) = state.mouse_focused_window.clone()
+                    && let Some(position) = state.mouse_location
+                {
+                    let modifiers = state.modifiers;
+                    drop(state);
+                    for (delta, touch_phase) in scroll_events {
+                        window.handle_input(PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta,
+                            modifiers,
+                            touch_phase,
                             source: ScrollSource::Pointer,
-                        });
-                        drop(state);
-                        window.handle_input(input);
+                        }));
                     }
                 }
             }
@@ -3795,5 +3997,264 @@ mod tests {
         touches.forget_window(|window| *window == "window A");
         assert!(touches.motion(0, point(px(5.), px(6.))).is_none());
         assert_eq!(touch_steps(touches.cancel()).len(), 1);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum ScrollStep {
+        Pixels(f32, f32, TouchPhase),
+        Lines(f32, f32, TouchPhase),
+    }
+
+    fn scroll_steps(
+        events: impl IntoIterator<Item = (ScrollDelta, TouchPhase)>,
+    ) -> Vec<ScrollStep> {
+        events
+            .into_iter()
+            .map(|(delta, phase)| match delta {
+                ScrollDelta::Pixels(point) => {
+                    ScrollStep::Pixels(f32::from(point.x), f32::from(point.y), phase)
+                }
+                ScrollDelta::Lines(point) => ScrollStep::Lines(point.x, point.y, phase),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finger_scroll_emits_started_moved_ended_across_gestures() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -15.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(45.0, 0.0, TouchPhase::Moved)]
+        );
+
+        scroll.on_axis_stop(wl_pointer::Axis::HorizontalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended)]
+        );
+
+        // Next gesture immediately begins with Started.
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, 10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(-30.0, 0.0, TouchPhase::Started)]
+        );
+    }
+
+    #[test]
+    fn diagonal_scroll_waits_for_both_axes_to_stop_before_ending() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, -5.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 15.0, TouchPhase::Started)]
+        );
+
+        // Stopping only vertical while horizontal continues keeps the gesture Moved.
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -8.0, false, -1.0, -1.0);
+        scroll.on_axis_stop(wl_pointer::Axis::VerticalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(24.0, 0.0, TouchPhase::Moved)]
+        );
+
+        // Stopping the remaining horizontal axis ends the gesture.
+        scroll.on_axis_stop(wl_pointer::Axis::HorizontalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended)]
+        );
+    }
+
+    #[test]
+    fn shift_release_mid_scroll_still_matches_raw_axis_stop() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        // Shift remaps vertical scroll delta to horizontal, while the protocol axis is vertical.
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, -10.0, true, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+
+        // Shift released before finger lift; compositor stops vertical axis.
+        scroll.on_axis_stop(wl_pointer::Axis::VerticalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended)]
+        );
+    }
+
+    #[test]
+    fn single_frame_finger_scroll_emits_started_then_ended() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        scroll.on_axis_stop(wl_pointer::Axis::HorizontalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [
+                ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started),
+                ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended),
+            ]
+        );
+    }
+
+    #[test]
+    fn wheel_and_wheel_tilt_stay_moved_without_spurious_ended() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Wheel);
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, 15.0, false, -1.0, -1.0);
+        scroll.on_axis_value120(wl_pointer::Axis::VerticalScroll, 120, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Lines(0.0, -SCROLL_LINES, TouchPhase::Moved)]
+        );
+
+        // Spurious AxisStop without active continuous gesture emits nothing.
+        scroll.on_axis_stop(wl_pointer::Axis::VerticalScroll);
+        assert!(scroll.finish_frame().is_empty());
+
+        // WheelTilt has no guaranteed AxisStop per protocol, so it stays Moved.
+        scroll.on_axis_source(AxisSource::WheelTilt);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -5.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(15.0, 0.0, TouchPhase::Moved)]
+        );
+        assert!(scroll.cancel().is_none());
+    }
+
+    #[test]
+    fn continuous_scroll_does_not_leak_state_into_finger_gesture() {
+        let mut scroll = WaylandScrollState::default();
+        // Continuous has no guaranteed AxisStop; it stays Moved without setting active axes.
+        scroll.on_axis_source(AxisSource::Continuous);
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 30.0, TouchPhase::Moved)]
+        );
+
+        // Subsequent Finger gesture still starts with Started and ends on AxisStop.
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+        scroll.on_axis_stop(wl_pointer::Axis::HorizontalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended)]
+        );
+    }
+
+    #[test]
+    fn axis_source_does_not_carry_across_frames_and_is_order_independent() {
+        let mut scroll = WaylandScrollState::default();
+        // Axis arriving before AxisSource::Wheel in the same frame still yields only discrete wheel.
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, 15.0, false, -1.0, -1.0);
+        scroll.on_axis_value120(wl_pointer::Axis::VerticalScroll, 120, false, -1.0, -1.0);
+        scroll.on_axis_source(AxisSource::Wheel);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Lines(0.0, -SCROLL_LINES, TouchPhase::Moved)]
+        );
+
+        // Axis arriving before AxisSource::Finger in the same frame still starts a Finger gesture.
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        scroll.on_axis_source(AxisSource::Finger);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+        scroll.on_axis_stop(wl_pointer::Axis::HorizontalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended)]
+        );
+
+        // A later frame without AxisSource does not inherit Finger.
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 30.0, TouchPhase::Moved)]
+        );
+        assert!(scroll.cancel().is_none());
+    }
+
+    #[test]
+    fn switching_from_active_finger_to_continuous_ends_finger_first() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+
+        scroll.on_axis_source(AxisSource::Continuous);
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, -5.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [
+                ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended),
+                ScrollStep::Pixels(0.0, 15.0, TouchPhase::Moved),
+            ]
+        );
+        assert!(scroll.cancel().is_none());
+    }
+
+    #[test]
+    fn zero_value_axis_does_not_stick_active_axes() {
+        let mut scroll = WaylandScrollState::default();
+        // Zero-value alone does not start a gesture.
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, 0.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Moved)]
+        );
+        assert!(scroll.cancel().is_none());
+
+        // Zero-value on vertical paired with non-zero horizontal only tracks horizontal.
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, 0.0, false, -1.0, -1.0);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+        scroll.on_axis_stop(wl_pointer::Axis::HorizontalScroll);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended)]
+        );
+    }
+
+    #[test]
+    fn leave_cancels_active_finger_scroll() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(scroll.finish_frame().len(), 1);
+        assert_eq!(
+            scroll_steps(scroll.cancel()),
+            [ScrollStep::Pixels(0.0, 0.0, TouchPhase::Cancelled)]
+        );
+        assert!(scroll.cancel().is_none());
     }
 }
