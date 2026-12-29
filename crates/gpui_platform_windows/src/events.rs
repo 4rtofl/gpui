@@ -653,16 +653,11 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
+    fn retrieve_caret_position(&self) -> Option<Bounds<DevicePixels>> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
             let caret_range = input_handler.selected_text_range(false)?;
             let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
+            Some(caret_position.to_device_pixels(scale_factor))
         })
     }
 
@@ -673,32 +668,18 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: Bounds<DevicePixels>) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
+        let (composition_form, candidate_form) = ime_position_forms(caret_position);
+        // SAFETY: `ctx` keeps the window's input context until it is dropped, and both
+        // forms are live for the calls, which only read them.
         unsafe {
-            ImmSetCompositionWindow(
-                *ctx,
-                &COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
-
-            ImmSetCandidateWindow(
-                *ctx,
-                &CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
+            ImmSetCompositionWindow(*ctx, &composition_form)
+                .ok()
+                .log_err();
+            ImmSetCandidateWindow(*ctx, &candidate_form).ok().log_err();
         }
     }
 
@@ -1529,6 +1510,34 @@ impl WindowsWindowInner {
     }
 }
 
+/// Where the IME puts its composition and candidate windows for a caret, in client coordinates.
+fn ime_position_forms(caret: Bounds<DevicePixels>) -> (COMPOSITIONFORM, CANDIDATEFORM) {
+    let line = RECT {
+        left: caret.left().0,
+        top: caret.top().0,
+        right: caret.right().0,
+        bottom: caret.bottom().0,
+    };
+    let composition_form = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: line.left,
+            y: line.top,
+        },
+        ..Default::default()
+    };
+    let candidate_form = CANDIDATEFORM {
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT {
+            x: line.left,
+            y: line.bottom,
+        },
+        rcArea: line,
+        ..Default::default()
+    };
+    (composition_form, candidate_form)
+}
+
 struct ImeContext {
     hwnd: HWND,
     himc: HIMC,
@@ -1872,5 +1881,69 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ime_position_forms;
+    use gpui::{Bounds, point, px, size};
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        UI::Input::Ime::{CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM},
+    };
+
+    #[test]
+    fn ime_candidates_avoid_the_whole_line_of_the_caret() {
+        let caret = Bounds::new(point(px(100.), px(640.)), size(px(2.), px(22.)));
+        for (scale_factor, line) in [
+            (
+                1.0,
+                RECT {
+                    left: 100,
+                    top: 640,
+                    right: 102,
+                    bottom: 662,
+                },
+            ),
+            (
+                1.5,
+                RECT {
+                    left: 150,
+                    top: 960,
+                    right: 153,
+                    bottom: 993,
+                },
+            ),
+        ] {
+            let (composition_form, candidate_form) =
+                ime_position_forms(caret.to_device_pixels(scale_factor));
+
+            assert_eq!(
+                composition_form,
+                COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: POINT {
+                        x: line.left,
+                        y: line.top,
+                    },
+                    ..Default::default()
+                },
+                "scale factor {scale_factor}"
+            );
+            assert_eq!(
+                candidate_form,
+                CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: POINT {
+                        x: line.left,
+                        y: line.bottom,
+                    },
+                    rcArea: line,
+                },
+                "scale factor {scale_factor}"
+            );
+        }
     }
 }

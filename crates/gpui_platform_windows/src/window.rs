@@ -68,6 +68,7 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
     pub(crate) touch_tracker: RefCell<crate::touch::TouchTracker>,
+    pub(crate) touch_dispatch: RefCell<crate::touch::TouchDispatchQueue>,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -196,6 +197,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             touch_tracker: RefCell::default(),
+            touch_dispatch: RefCell::default(),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
@@ -1097,13 +1099,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let scale_factor = self.state.scale_factor.get();
-        let caret_position = POINT {
-            x: (bounds.origin.x.as_f32() * scale_factor) as i32,
-            y: (bounds.origin.y.as_f32() * scale_factor) as i32
-                + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
-        };
-
+        let caret_position = bounds.to_device_pixels(self.state.scale_factor.get());
         self.inner
             .update_ime_position(self.inner.hwnd, caret_position);
     }

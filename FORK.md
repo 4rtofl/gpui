@@ -22,13 +22,17 @@ It takes these from pull requests to zed-industries/gpui, whose authors are thos
 | [#453](https://github.com/zed-industries/gpui/pull/453) Wrap right-to-left paragraphs in reading order | Hossein Mohammadi | `efff2cab` |
 | [#433](https://github.com/zed-industries/gpui/pull/433) Carets and selections in right-to-left text | JameelSawafta | reworked in `crates/gpui/src/text_system/line_layout.rs` |
 
-It also has what is on the branch `v0.3.0-touch`, touchscreens on Wayland and Windows:
+It also has what is on the branch `v0.3.0-touch-ime`, touchscreens on Wayland and Windows, and the candidates of an IME on
+Windows:
 
 | Change | By | Commit here |
 | --- | --- | --- |
 | [#446](https://github.com/zed-industries/gpui/pull/446) Touchscreens on Wayland | W4HO | `57b23e95` |
 | [#814](https://github.com/zed-industries/gpui/pull/814) Window controls at the point Windows asks about | Yuichiro Oishi | `322fdeed` |
 | Touchscreens on Windows (`WM_POINTER*`) | Yuichiro Oishi | `fca01dc1` |
+| Touches on Windows told in order, and not while another is handled | Yuichiro Oishi | `f8fd6961` |
+| Where a scroll by fingers on Wayland starts and ends | Yuichiro Oishi | `d961efef`, `6bab5dd1` |
+| [#165](https://github.com/zed-industries/gpui/pull/165) The candidates of a Windows IME off the line being typed | Yuichiro Oishi | `48455571`, `0bb3b3a2` |
 
 In a right-to-left window, that point is flipped as every other one is.
 
