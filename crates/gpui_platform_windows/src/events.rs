@@ -1511,18 +1511,27 @@ impl WindowsWindowInner {
 
 /// Where the IME puts its composition and candidate windows for a caret, in client coordinates.
 fn ime_position_forms(caret: Bounds<DevicePixels>) -> (COMPOSITIONFORM, CANDIDATEFORM) {
-    let caret_position = POINT {
-        x: caret.left().0,
-        y: caret.top().0 + caret.size.height.0 / 2,
+    let line = RECT {
+        left: caret.left().0,
+        top: caret.top().0,
+        right: caret.right().0,
+        bottom: caret.bottom().0,
     };
     let composition_form = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
-        ptCurrentPos: caret_position,
+        ptCurrentPos: POINT {
+            x: line.left,
+            y: line.top,
+        },
         ..Default::default()
     };
     let candidate_form = CANDIDATEFORM {
-        dwStyle: CFS_CANDIDATEPOS,
-        ptCurrentPos: caret_position,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT {
+            x: line.left,
+            y: line.bottom,
+        },
+        rcArea: line,
         ..Default::default()
     };
     (composition_form, candidate_form)
