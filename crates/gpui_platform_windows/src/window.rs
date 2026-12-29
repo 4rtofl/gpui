@@ -67,6 +67,7 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
     pub(crate) touch_tracker: RefCell<crate::touch::TouchTracker>,
+    pub(crate) touch_dispatch: RefCell<crate::touch::TouchDispatchQueue>,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -195,6 +196,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             touch_tracker: RefCell::default(),
+            touch_dispatch: RefCell::default(),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })

@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 use gpui::{Pixels, PlatformInput, Point, TouchEvent, TouchId, TouchPhase};
 use smallvec::SmallVec;
@@ -17,16 +21,40 @@ use windows::Win32::{
 use crate::util::{HiLoWord, logical_point};
 use crate::window::WindowsWindowInner;
 
+/// Queues touch events captured synchronously inside the window procedure for
+/// ordered delivery on GPUI's foreground executor.
+#[derive(Default)]
+pub(crate) struct TouchDispatchQueue {
+    events: VecDeque<TouchEvent>,
+    scheduled: bool,
+}
+
 /// Maps Win32 `WM_POINTER*` touchscreen contacts onto GPUI's `TouchEvent` stream.
 ///
 /// Windows recycles 16-bit pointer IDs once a contact ends, whereas GPUI expects
-/// each contact to have a distinct [`TouchId`]. Tracking active contacts here also
-/// retains the last known logical position for messages like
-/// `WM_POINTERCAPTURECHANGED` that carry no coordinates.
+/// each contact to have a distinct [`TouchId`]. Tracking pointer sequences here
+/// also keeps consumption vs. `DefWindowProcW` delegation consistent across an
+/// entire pointer lifecycle and retains the last known logical position for
+/// messages like `WM_POINTERCAPTURECHANGED` that carry no coordinates.
 #[derive(Default)]
 pub(crate) struct TouchTracker {
     next_id: u64,
-    active: HashMap<u16, ActiveTouch>,
+    pointers: HashMap<u16, TrackedPointer>,
+}
+
+#[derive(Clone, Copy)]
+enum TrackedPointer {
+    /// Consumed `WM_POINTERENTER` for a touch pointer; keep consuming until the
+    /// contact starts or leaves.
+    Entered,
+    /// Active touch contact with a live `TouchId` in GPUI.
+    Active(ActiveTouch),
+    /// Ended or cancelled touch contact waiting for its trailing `WM_POINTERLEAVE`
+    /// so the whole sequence stays consumed consistently.
+    Ended,
+    /// Pointer sequence was left to `DefWindowProcW` because `GetPointerInfo`
+    /// failed on `WM_POINTERENTER`; keep passing through until it ends.
+    Passthrough,
 }
 
 #[derive(Clone, Copy)]
@@ -36,11 +64,23 @@ struct ActiveTouch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchMessageKind {
+enum PointerMessage {
+    Enter,
     Down,
     Update,
     Up,
-    Cancel,
+    CaptureChanged,
+    Leave,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerDevice {
+    /// `GetPointerInfo` succeeded with `PT_TOUCH`.
+    Touch,
+    /// `GetPointerInfo` succeeded with a non-touch pointer type (mouse, pen, touchpad).
+    NonTouch,
+    /// `GetPointerInfo` failed.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,55 +89,67 @@ struct TouchSample {
     predicted_position: Option<Point<Pixels>>,
 }
 
-impl TouchTracker {
-    fn is_tracked(&self, pointer_id: u16) -> bool {
-        self.active.contains_key(&pointer_id)
-    }
+#[derive(Debug)]
+struct PointerHandling {
+    consume: bool,
+    events: SmallVec<[TouchEvent; 4]>,
+}
 
-    fn cancel_stale(&mut self, pointer_id: u16) -> Option<TouchEvent> {
-        let stale = self.active.remove(&pointer_id)?;
-        Some(TouchEvent {
-            id: stale.id,
-            phase: TouchPhase::Cancelled,
-            position: stale.last_position,
-            predicted_position: None,
-            force: None,
-        })
-    }
-
-    fn begin(&mut self, pointer_id: u16, position: Point<Pixels>) -> SmallVec<[TouchEvent; 2]> {
-        let mut events = SmallVec::new();
-        // If Windows reused a pointer ID whose terminal message was missed, close
-        // the stale contact first so GPUI's recognizer does not keep it alive.
-        if let Some(cancelled) = self.cancel_stale(pointer_id) {
-            events.push(cancelled);
+impl PointerHandling {
+    fn passthrough(events: SmallVec<[TouchEvent; 4]>) -> Self {
+        Self {
+            consume: false,
+            events,
         }
+    }
+
+    fn consumed(events: SmallVec<[TouchEvent; 4]>) -> Self {
+        Self {
+            consume: true,
+            events,
+        }
+    }
+}
+
+fn cancelled_event(contact: ActiveTouch) -> TouchEvent {
+    TouchEvent {
+        id: contact.id,
+        phase: TouchPhase::Cancelled,
+        position: contact.last_position,
+        predicted_position: None,
+        force: None,
+    }
+}
+
+impl TouchTracker {
+    fn start_contact(&mut self, pointer_id: u16, position: Point<Pixels>) -> TouchEvent {
         self.next_id += 1;
         let id = TouchId(self.next_id);
-        self.active.insert(
+        self.pointers.insert(
             pointer_id,
-            ActiveTouch {
+            TrackedPointer::Active(ActiveTouch {
                 id,
                 last_position: position,
-            },
+            }),
         );
-        events.push(TouchEvent {
+        TouchEvent {
             id,
             phase: TouchPhase::Started,
             position,
             predicted_position: None,
             force: None,
-        });
-        events
+        }
     }
 
-    fn update(
+    fn update_active(
         &mut self,
         pointer_id: u16,
         position: Point<Pixels>,
         predicted_position: Option<Point<Pixels>>,
     ) -> Option<TouchEvent> {
-        let contact = self.active.get_mut(&pointer_id)?;
+        let Some(TrackedPointer::Active(contact)) = self.pointers.get_mut(&pointer_id) else {
+            return None;
+        };
         contact.last_position = position;
         Some(TouchEvent {
             id: contact.id,
@@ -108,13 +160,20 @@ impl TouchTracker {
         })
     }
 
-    fn finish(
+    fn finish_active(
         &mut self,
         pointer_id: u16,
         phase: TouchPhase,
         position: Option<Point<Pixels>>,
+        next_state: Option<TrackedPointer>,
     ) -> Option<TouchEvent> {
-        let contact = self.active.remove(&pointer_id)?;
+        let previous = match next_state {
+            Some(state) => self.pointers.insert(pointer_id, state),
+            None => self.pointers.remove(&pointer_id),
+        };
+        let Some(TrackedPointer::Active(contact)) = previous else {
+            return None;
+        };
         Some(TouchEvent {
             id: contact.id,
             phase,
@@ -123,72 +182,225 @@ impl TouchTracker {
             force: None,
         })
     }
-}
 
-/// Translates an oldest-first batch of samples from one pointer message into GPUI
-/// touch events. Only the newest `Moved` sample keeps a predicted position.
-fn build_touch_events(
-    tracker: &mut TouchTracker,
-    pointer_id: u16,
-    kind: TouchMessageKind,
-    samples: &[TouchSample],
-) -> SmallVec<[TouchEvent; 4]> {
-    let mut events = SmallVec::new();
-    match kind {
-        TouchMessageKind::Cancel => {
-            if let Some(event) = tracker.finish(pointer_id, TouchPhase::Cancelled, None) {
-                events.push(event);
+    /// Processes a Win32 pointer message, deciding both whether to consume the
+    /// message (`Some(0)`) or leave it to `DefWindowProcW` (`None`), and which
+    /// GPUI `TouchEvent`s to emit.
+    ///
+    /// `collect_samples` is invoked only when contact coordinates are needed and
+    /// must return samples in oldest-first order.
+    fn handle_message(
+        &mut self,
+        pointer_id: u16,
+        message: PointerMessage,
+        canceled: bool,
+        device: PointerDevice,
+        collect_samples: impl FnOnce() -> SmallVec<[TouchSample; 8]>,
+    ) -> PointerHandling {
+        let mut events = SmallVec::new();
+
+        if device == PointerDevice::NonTouch {
+            // If Windows reused a pointer ID whose touch termination was missed
+            // for a non-touch device (pen, mouse, touchpad), cancel the stale
+            // touch and let default handling process the new device's message.
+            if let Some(TrackedPointer::Active(stale)) = self.pointers.remove(&pointer_id) {
+                events.push(cancelled_event(stale));
             }
+            return PointerHandling::passthrough(events);
         }
-        TouchMessageKind::Down => {
-            let Some((first, rest)) = samples.split_first() else {
-                return events;
-            };
-            events.extend(tracker.begin(pointer_id, first.position));
-            for (index, sample) in rest.iter().enumerate() {
-                let predicted = if index + 1 == rest.len() {
-                    sample.predicted_position
-                } else {
-                    None
-                };
-                if let Some(event) = tracker.update(pointer_id, sample.position, predicted) {
-                    events.push(event);
+
+        match message {
+            PointerMessage::Enter => {
+                if let Some(TrackedPointer::Active(stale)) = self.pointers.remove(&pointer_id) {
+                    events.push(cancelled_event(stale));
+                }
+                if canceled {
+                    return if device == PointerDevice::Touch {
+                        PointerHandling::consumed(events)
+                    } else {
+                        PointerHandling::passthrough(events)
+                    };
+                }
+                match device {
+                    PointerDevice::Touch => {
+                        self.pointers.insert(pointer_id, TrackedPointer::Entered);
+                        PointerHandling::consumed(events)
+                    }
+                    PointerDevice::Unknown => {
+                        self.pointers
+                            .insert(pointer_id, TrackedPointer::Passthrough);
+                        PointerHandling::passthrough(events)
+                    }
+                    PointerDevice::NonTouch => unreachable!(),
                 }
             }
-        }
-        TouchMessageKind::Update => {
-            for (index, sample) in samples.iter().enumerate() {
-                let predicted = if index + 1 == samples.len() {
-                    sample.predicted_position
-                } else {
-                    None
-                };
-                if let Some(event) = tracker.update(pointer_id, sample.position, predicted) {
-                    events.push(event);
+            PointerMessage::Down => {
+                let state = self.pointers.get(&pointer_id).copied();
+                match state {
+                    Some(TrackedPointer::Passthrough) => {
+                        return PointerHandling::passthrough(events);
+                    }
+                    None if device == PointerDevice::Unknown => {
+                        return PointerHandling::passthrough(events);
+                    }
+                    _ => {}
                 }
-            }
-        }
-        TouchMessageKind::Up => {
-            if let Some((last, preceding)) = samples.split_last() {
-                for sample in preceding {
-                    if let Some(event) = tracker.update(pointer_id, sample.position, None) {
+
+                if canceled {
+                    if let Some(event) = self.finish_active(
+                        pointer_id,
+                        TouchPhase::Cancelled,
+                        None,
+                        Some(TrackedPointer::Ended),
+                    ) {
+                        events.push(event);
+                    } else {
+                        self.pointers.insert(pointer_id, TrackedPointer::Ended);
+                    }
+                    return PointerHandling::consumed(events);
+                }
+
+                let samples = collect_samples();
+                let Some((first, rest)) = samples.split_first() else {
+                    return match state {
+                        Some(TrackedPointer::Active(stale)) => {
+                            events.push(cancelled_event(stale));
+                            self.pointers.insert(pointer_id, TrackedPointer::Entered);
+                            PointerHandling::consumed(events)
+                        }
+                        Some(TrackedPointer::Entered | TrackedPointer::Ended) => {
+                            self.pointers.insert(pointer_id, TrackedPointer::Entered);
+                            PointerHandling::consumed(events)
+                        }
+                        None => PointerHandling::passthrough(events),
+                        Some(TrackedPointer::Passthrough) => unreachable!(),
+                    };
+                };
+
+                // If Windows reused a pointer ID whose terminal message was missed,
+                // close the stale contact first so GPUI's recognizer drops it.
+                if let Some(TrackedPointer::Active(stale)) = state {
+                    events.push(cancelled_event(stale));
+                }
+                events.push(self.start_contact(pointer_id, first.position));
+                for (index, sample) in rest.iter().enumerate() {
+                    let predicted = if index + 1 == rest.len() {
+                        sample.predicted_position
+                    } else {
+                        None
+                    };
+                    if let Some(event) = self.update_active(pointer_id, sample.position, predicted)
+                    {
                         events.push(event);
                     }
                 }
-                if let Some(event) =
-                    tracker.finish(pointer_id, TouchPhase::Ended, Some(last.position))
-                {
-                    events.push(event);
+                PointerHandling::consumed(events)
+            }
+            PointerMessage::Update => match self.pointers.get(&pointer_id).copied() {
+                None | Some(TrackedPointer::Passthrough) => PointerHandling::passthrough(events),
+                Some(TrackedPointer::Entered) => {
+                    if canceled {
+                        self.pointers.insert(pointer_id, TrackedPointer::Ended);
+                    }
+                    PointerHandling::consumed(events)
                 }
-            } else if let Some(event) = tracker.finish(pointer_id, TouchPhase::Ended, None) {
-                events.push(event);
+                Some(TrackedPointer::Ended) => PointerHandling::consumed(events),
+                Some(TrackedPointer::Active(_)) => {
+                    if canceled {
+                        if let Some(event) = self.finish_active(
+                            pointer_id,
+                            TouchPhase::Cancelled,
+                            None,
+                            Some(TrackedPointer::Ended),
+                        ) {
+                            events.push(event);
+                        }
+                    } else {
+                        let samples = collect_samples();
+                        for (index, sample) in samples.iter().enumerate() {
+                            let predicted = if index + 1 == samples.len() {
+                                sample.predicted_position
+                            } else {
+                                None
+                            };
+                            if let Some(event) =
+                                self.update_active(pointer_id, sample.position, predicted)
+                            {
+                                events.push(event);
+                            }
+                        }
+                    }
+                    PointerHandling::consumed(events)
+                }
+            },
+            PointerMessage::Up => match self.pointers.get(&pointer_id).copied() {
+                None | Some(TrackedPointer::Passthrough) => PointerHandling::passthrough(events),
+                Some(TrackedPointer::Entered | TrackedPointer::Ended) => {
+                    self.pointers.insert(pointer_id, TrackedPointer::Ended);
+                    PointerHandling::consumed(events)
+                }
+                Some(TrackedPointer::Active(_)) => {
+                    if canceled {
+                        if let Some(event) = self.finish_active(
+                            pointer_id,
+                            TouchPhase::Cancelled,
+                            None,
+                            Some(TrackedPointer::Ended),
+                        ) {
+                            events.push(event);
+                        }
+                    } else {
+                        let samples = collect_samples();
+                        if let Some((last, preceding)) = samples.split_last() {
+                            for sample in preceding {
+                                if let Some(event) =
+                                    self.update_active(pointer_id, sample.position, None)
+                                {
+                                    events.push(event);
+                                }
+                            }
+                            if let Some(event) = self.finish_active(
+                                pointer_id,
+                                TouchPhase::Ended,
+                                Some(last.position),
+                                Some(TrackedPointer::Ended),
+                            ) {
+                                events.push(event);
+                            }
+                        } else if let Some(event) = self.finish_active(
+                            pointer_id,
+                            TouchPhase::Ended,
+                            None,
+                            Some(TrackedPointer::Ended),
+                        ) {
+                            events.push(event);
+                        }
+                    }
+                    PointerHandling::consumed(events)
+                }
+            },
+            PointerMessage::CaptureChanged | PointerMessage::Leave => {
+                match self.pointers.remove(&pointer_id) {
+                    None | Some(TrackedPointer::Passthrough) => {
+                        PointerHandling::passthrough(events)
+                    }
+                    Some(TrackedPointer::Entered | TrackedPointer::Ended) => {
+                        PointerHandling::consumed(events)
+                    }
+                    Some(TrackedPointer::Active(contact)) => {
+                        events.push(cancelled_event(contact));
+                        PointerHandling::consumed(events)
+                    }
+                }
             }
         }
     }
-    events
 }
 
-fn collect_pointer_history(pointer_id: u32, latest: &POINTER_INFO) -> SmallVec<[POINTER_INFO; 8]> {
+fn collect_pointer_history_newest_first(
+    pointer_id: u32,
+    latest: &POINTER_INFO,
+) -> SmallVec<[POINTER_INFO; 8]> {
     if latest.historyCount <= 1 {
         return SmallVec::from_slice(&[*latest]);
     }
@@ -203,12 +415,34 @@ fn collect_pointer_history(pointer_id: u32, latest: &POINTER_INFO) -> SmallVec<[
         unsafe { GetPointerInfoHistory(pointer_id, &mut count, Some(history.as_mut_ptr())) };
     if result.is_ok() && count > 0 {
         history.truncate(count as usize);
-        // Win32 returns coalesced history newest-first; GPUI consumes oldest-first.
-        history.reverse();
         history
     } else {
         SmallVec::from_slice(&[*latest])
     }
+}
+
+/// Converts a newest-first `GetPointerInfoHistory` slice into oldest-first
+/// logical `TouchSample`s.
+fn samples_from_newest_first_history(
+    entries_newest_first: &[POINTER_INFO],
+    mut to_logical: impl FnMut(POINT) -> Option<Point<Pixels>>,
+) -> SmallVec<[TouchSample; 8]> {
+    entries_newest_first
+        .iter()
+        .rev()
+        .filter_map(|entry| {
+            let position = to_logical(entry.ptPixelLocationRaw)?;
+            let predicted_position = if entry.ptPixelLocation != entry.ptPixelLocationRaw {
+                to_logical(entry.ptPixelLocation)
+            } else {
+                None
+            };
+            Some(TouchSample {
+                position,
+                predicted_position,
+            })
+        })
+        .collect()
 }
 
 fn screen_to_logical(hwnd: HWND, mut screen_pt: POINT, scale_factor: f32) -> Option<Point<Pixels>> {
@@ -219,107 +453,129 @@ fn screen_to_logical(hwnd: HWND, mut screen_pt: POINT, scale_factor: f32) -> Opt
 }
 
 impl WindowsWindowInner {
-    fn dispatch_touch_event(&self, event: TouchEvent) {
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            func(PlatformInput::Touch(event));
-            self.state.callbacks.input.set(Some(func));
+    fn enqueue_touch_events(self: &Rc<Self>, events: impl IntoIterator<Item = TouchEvent>) {
+        let should_spawn = {
+            let mut queue = self.state.touch_dispatch.borrow_mut();
+            let before = queue.events.len();
+            queue.events.extend(events);
+            if queue.events.len() == before || queue.scheduled {
+                false
+            } else {
+                queue.scheduled = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        // Defer GPUI window updates out of the synchronous Win32 window procedure
+        // so re-entrant pointer messages (such as `WM_POINTERCAPTURECHANGED`) do
+        // not double-borrow `App` or drop events.
+        let window = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade() {
+                    window.drain_touch_events();
+                }
+            })
+            .detach();
+    }
+
+    fn drain_touch_events(&self) {
+        struct ResetScheduled<'a>(&'a RefCell<TouchDispatchQueue>);
+        impl Drop for ResetScheduled<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().scheduled = false;
+            }
+        }
+        let _reset = ResetScheduled(&self.state.touch_dispatch);
+
+        loop {
+            if self.destroyed.get() {
+                self.state.touch_dispatch.borrow_mut().events.clear();
+                return;
+            }
+            let Some(event) = self.state.touch_dispatch.borrow_mut().events.pop_front() else {
+                return;
+            };
+            if let Some(mut func) = self.state.callbacks.input.take() {
+                func(PlatformInput::Touch(event));
+                self.state.callbacks.input.set(Some(func));
+            } else {
+                log::warn!(
+                    "dropped touch event {:?}: input callback is in use",
+                    event.phase
+                );
+            }
         }
     }
 
     pub(crate) fn handle_pointer_msg(
-        &self,
+        self: &Rc<Self>,
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
         let pointer_id = wparam.loword();
+        let message = match msg {
+            WM_POINTERENTER => PointerMessage::Enter,
+            WM_POINTERDOWN => PointerMessage::Down,
+            WM_POINTERUPDATE => PointerMessage::Update,
+            WM_POINTERUP => PointerMessage::Up,
+            WM_POINTERCAPTURECHANGED => PointerMessage::CaptureChanged,
+            WM_POINTERLEAVE => PointerMessage::Leave,
+            _ => return None,
+        };
+        let canceled = (u32::from(wparam.hiword()) & POINTER_MESSAGE_FLAG_CANCELED) != 0;
+
         let mut info = POINTER_INFO::default();
         // SAFETY: `info` is a writable local for the duration of this call.
         let has_info = unsafe { GetPointerInfo(u32::from(pointer_id), &mut info) }.is_ok();
-
-        if has_info && info.pointerType != PT_TOUCH {
-            // If Windows reused a pointer ID whose touch termination was missed
-            // for a non-touch device (pen, mouse, touchpad), cancel the stale
-            // touch and let default handling process the new device's message.
-            let stale = self
-                .state
-                .touch_tracker
-                .borrow_mut()
-                .cancel_stale(pointer_id);
-            if let Some(event) = stale {
-                self.dispatch_touch_event(event);
-            }
-            return None;
-        }
-
-        if !has_info && !self.state.touch_tracker.borrow().is_tracked(pointer_id) {
-            return None;
-        }
-
-        if msg == WM_POINTERENTER {
-            return Some(0);
-        }
-
-        let canceled = (u32::from(wparam.hiword()) & POINTER_MESSAGE_FLAG_CANCELED) != 0;
-        let kind = if canceled {
-            TouchMessageKind::Cancel
+        let device = if !has_info {
+            PointerDevice::Unknown
+        } else if info.pointerType == PT_TOUCH {
+            PointerDevice::Touch
         } else {
-            match msg {
-                WM_POINTERDOWN => TouchMessageKind::Down,
-                WM_POINTERUPDATE => TouchMessageKind::Update,
-                WM_POINTERUP => TouchMessageKind::Up,
-                WM_POINTERCAPTURECHANGED | WM_POINTERLEAVE => TouchMessageKind::Cancel,
-                _ => return Some(0),
-            }
+            PointerDevice::NonTouch
         };
 
         let scale_factor = self.state.scale_factor.get();
-        let samples: SmallVec<[TouchSample; 8]> = if kind == TouchMessageKind::Cancel {
-            SmallVec::new()
-        } else if has_info {
-            let history = collect_pointer_history(u32::from(pointer_id), &info);
-            history
-                .iter()
-                .filter_map(|entry| {
-                    let position = screen_to_logical(hwnd, entry.ptPixelLocationRaw, scale_factor)?;
-                    let predicted_position = if entry.ptPixelLocation != entry.ptPixelLocationRaw {
-                        screen_to_logical(hwnd, entry.ptPixelLocation, scale_factor)
-                    } else {
-                        None
-                    };
-                    Some(TouchSample {
-                        position,
-                        predicted_position,
+        let handling = self.state.touch_tracker.borrow_mut().handle_message(
+            pointer_id,
+            message,
+            canceled,
+            device,
+            || {
+                if has_info {
+                    let history =
+                        collect_pointer_history_newest_first(u32::from(pointer_id), &info);
+                    samples_from_newest_first_history(&history, |pt| {
+                        screen_to_logical(hwnd, pt, scale_factor)
                     })
-                })
-                .collect()
-        } else {
-            let screen_pt = POINT {
-                x: lparam.signed_loword().into(),
-                y: lparam.signed_hiword().into(),
-            };
-            screen_to_logical(hwnd, screen_pt, scale_factor)
-                .map(|position| TouchSample {
-                    position,
-                    predicted_position: None,
-                })
-                .into_iter()
-                .collect()
-        };
+                } else {
+                    let screen_pt = POINT {
+                        x: lparam.signed_loword().into(),
+                        y: lparam.signed_hiword().into(),
+                    };
+                    screen_to_logical(hwnd, screen_pt, scale_factor)
+                        .map(|position| TouchSample {
+                            position,
+                            predicted_position: None,
+                        })
+                        .into_iter()
+                        .collect()
+                }
+            },
+        );
 
-        let events = {
-            let mut tracker = self.state.touch_tracker.borrow_mut();
-            build_touch_events(&mut tracker, pointer_id, kind, &samples)
-        };
-
-        for event in events {
-            self.dispatch_touch_event(event);
+        if !handling.events.is_empty() {
+            self.enqueue_touch_events(handling.events);
         }
 
         // Consume handled touch pointer messages so `DefWindowProcW` does not promote
         // them into duplicate compatibility mouse input.
-        Some(0)
+        handling.consume.then_some(0)
     }
 }
 
@@ -335,103 +591,169 @@ mod tests {
         }
     }
 
+    fn send(
+        tracker: &mut TouchTracker,
+        pointer_id: u16,
+        message: PointerMessage,
+        device: PointerDevice,
+        samples: &[TouchSample],
+    ) -> PointerHandling {
+        tracker.handle_message(pointer_id, message, false, device, || {
+            SmallVec::from_slice(samples)
+        })
+    }
+
     #[test]
     fn contact_lifecycle_and_reused_pointer_ids() {
         let mut tracker = TouchTracker::default();
 
-        let down = build_touch_events(
+        let enter = send(
             &mut tracker,
             10,
-            TouchMessageKind::Down,
+            PointerMessage::Enter,
+            PointerDevice::Touch,
+            &[],
+        );
+        assert!(enter.consume);
+        assert!(enter.events.is_empty());
+
+        let down = send(
+            &mut tracker,
+            10,
+            PointerMessage::Down,
+            PointerDevice::Touch,
             &[sample(10., 20.)],
         );
-        assert_eq!(down.len(), 1);
-        assert_eq!(down[0].phase, TouchPhase::Started);
-        assert_eq!(down[0].position, point(px(10.), px(20.)));
-        let first_id = down[0].id;
+        assert!(down.consume);
+        assert_eq!(down.events.len(), 1);
+        assert_eq!(down.events[0].phase, TouchPhase::Started);
+        assert_eq!(down.events[0].position, point(px(10.), px(20.)));
+        let first_id = down.events[0].id;
 
-        let moved = build_touch_events(
+        let moved = send(
             &mut tracker,
             10,
-            TouchMessageKind::Update,
+            PointerMessage::Update,
+            PointerDevice::Touch,
             &[sample(12., 40.)],
         );
-        assert_eq!(moved.len(), 1);
-        assert_eq!((moved[0].id, moved[0].phase), (first_id, TouchPhase::Moved));
-
-        let up = build_touch_events(&mut tracker, 10, TouchMessageKind::Up, &[sample(12., 50.)]);
-        assert_eq!(up.len(), 1);
-        assert_eq!((up[0].id, up[0].phase), (first_id, TouchPhase::Ended));
-
-        assert!(
-            build_touch_events(
-                &mut tracker,
-                10,
-                TouchMessageKind::Update,
-                &[sample(12., 60.)]
-            )
-            .is_empty()
+        assert!(moved.consume);
+        assert_eq!(moved.events.len(), 1);
+        assert_eq!(
+            (moved.events[0].id, moved.events[0].phase),
+            (first_id, TouchPhase::Moved)
         );
-        assert!(build_touch_events(&mut tracker, 10, TouchMessageKind::Cancel, &[]).is_empty());
 
-        let next = build_touch_events(&mut tracker, 10, TouchMessageKind::Down, &[sample(1., 2.)]);
-        assert_eq!(next.len(), 1);
-        assert_ne!(next[0].id, first_id);
-        assert_eq!(next[0].phase, TouchPhase::Started);
+        let up = send(
+            &mut tracker,
+            10,
+            PointerMessage::Up,
+            PointerDevice::Touch,
+            &[sample(12., 50.)],
+        );
+        assert!(up.consume);
+        assert_eq!(up.events.len(), 1);
+        assert_eq!(
+            (up.events[0].id, up.events[0].phase),
+            (first_id, TouchPhase::Ended)
+        );
+
+        let leave = send(
+            &mut tracker,
+            10,
+            PointerMessage::Leave,
+            PointerDevice::Touch,
+            &[],
+        );
+        assert!(leave.consume);
+        assert!(leave.events.is_empty());
+
+        let stray = send(
+            &mut tracker,
+            10,
+            PointerMessage::Update,
+            PointerDevice::Touch,
+            &[sample(12., 60.)],
+        );
+        assert!(!stray.consume);
+        assert!(stray.events.is_empty());
+
+        let next = send(
+            &mut tracker,
+            10,
+            PointerMessage::Down,
+            PointerDevice::Touch,
+            &[sample(1., 2.)],
+        );
+        assert!(next.consume);
+        assert_eq!(next.events.len(), 1);
+        assert_ne!(next.events[0].id, first_id);
+        assert_eq!(next.events[0].phase, TouchPhase::Started);
     }
 
     #[test]
     fn coalesced_history_replays_oldest_first_and_predicts_only_latest() {
         let mut tracker = TouchTracker::default();
 
-        let down = build_touch_events(
+        let mut newest = POINTER_INFO::default();
+        newest.ptPixelLocationRaw = POINT { x: 200, y: 350 };
+        newest.ptPixelLocation = POINT { x: 200, y: 336 };
+
+        let mut older = POINTER_INFO::default();
+        older.ptPixelLocationRaw = POINT { x: 200, y: 380 };
+        older.ptPixelLocation = POINT { x: 200, y: 370 };
+
+        let samples = samples_from_newest_first_history(&[newest, older], |pt| {
+            Some(logical_point(pt.x as f32, pt.y as f32, 2.0))
+        });
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].position, point(px(100.), px(190.)));
+        assert_eq!(samples[1].position, point(px(100.), px(175.)));
+
+        let down = send(
             &mut tracker,
             3,
-            TouchMessageKind::Down,
+            PointerMessage::Down,
+            PointerDevice::Touch,
             &[sample(100., 200.)],
         );
-        let id = down[0].id;
+        let id = down.events[0].id;
 
-        let updates = build_touch_events(
+        let updates = send(
             &mut tracker,
             3,
-            TouchMessageKind::Update,
-            &[
-                TouchSample {
-                    position: point(px(100.), px(190.)),
-                    predicted_position: Some(point(px(100.), px(185.))),
-                },
-                TouchSample {
-                    position: point(px(100.), px(175.)),
-                    predicted_position: Some(point(px(100.), px(168.))),
-                },
-            ],
+            PointerMessage::Update,
+            PointerDevice::Touch,
+            &samples,
         );
-        assert_eq!(updates.len(), 2);
-        assert_eq!(updates[0].id, id);
-        assert_eq!(updates[0].position, point(px(100.), px(190.)));
-        assert_eq!(updates[0].predicted_position, None);
+        assert!(updates.consume);
+        assert_eq!(updates.events.len(), 2);
+        assert_eq!(updates.events[0].id, id);
+        assert_eq!(updates.events[0].position, point(px(100.), px(190.)));
+        assert_eq!(updates.events[0].predicted_position, None);
 
-        assert_eq!(updates[1].id, id);
-        assert_eq!(updates[1].position, point(px(100.), px(175.)));
+        assert_eq!(updates.events[1].id, id);
+        assert_eq!(updates.events[1].position, point(px(100.), px(175.)));
         assert_eq!(
-            updates[1].predicted_position,
+            updates.events[1].predicted_position,
             Some(point(px(100.), px(168.)))
         );
 
-        let up = build_touch_events(
+        let up = send(
             &mut tracker,
             3,
-            TouchMessageKind::Up,
+            PointerMessage::Up,
+            PointerDevice::Touch,
             &[sample(100., 160.), sample(100., 150.)],
         );
-        assert_eq!(up.len(), 2);
+        assert!(up.consume);
+        assert_eq!(up.events.len(), 2);
         assert_eq!(
-            (up[0].phase, up[0].position),
+            (up.events[0].phase, up.events[0].position),
             (TouchPhase::Moved, point(px(100.), px(160.)))
         );
         assert_eq!(
-            (up[1].phase, up[1].position),
+            (up.events[1].phase, up.events[1].position),
             (TouchPhase::Ended, point(px(100.), px(150.)))
         );
     }
@@ -439,53 +761,231 @@ mod tests {
     #[test]
     fn cancel_uses_last_position_without_affecting_other_contacts() {
         let mut tracker = TouchTracker::default();
-        let first =
-            build_touch_events(&mut tracker, 1, TouchMessageKind::Down, &[sample(20., 30.)]);
-        let second =
-            build_touch_events(&mut tracker, 2, TouchMessageKind::Down, &[sample(80., 90.)]);
-        build_touch_events(
+        let first = send(
             &mut tracker,
             1,
-            TouchMessageKind::Update,
+            PointerMessage::Down,
+            PointerDevice::Touch,
+            &[sample(20., 30.)],
+        );
+        let second = send(
+            &mut tracker,
+            2,
+            PointerMessage::Down,
+            PointerDevice::Touch,
+            &[sample(80., 90.)],
+        );
+        send(
+            &mut tracker,
+            1,
+            PointerMessage::Update,
+            PointerDevice::Touch,
             &[sample(25., 60.)],
         );
 
-        let cancelled = build_touch_events(&mut tracker, 1, TouchMessageKind::Cancel, &[]);
-        assert_eq!(cancelled.len(), 1);
-        assert_eq!(cancelled[0].id, first[0].id);
-        assert_eq!(cancelled[0].phase, TouchPhase::Cancelled);
-        assert_eq!(cancelled[0].position, point(px(25.), px(60.)));
+        let cancelled = send(
+            &mut tracker,
+            1,
+            PointerMessage::CaptureChanged,
+            PointerDevice::Unknown,
+            &[],
+        );
+        assert!(cancelled.consume);
+        assert_eq!(cancelled.events.len(), 1);
+        assert_eq!(cancelled.events[0].id, first.events[0].id);
+        assert_eq!(cancelled.events[0].phase, TouchPhase::Cancelled);
+        assert_eq!(cancelled.events[0].position, point(px(25.), px(60.)));
 
-        let ended = build_touch_events(&mut tracker, 2, TouchMessageKind::Up, &[]);
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].id, second[0].id);
-        assert_eq!(ended[0].phase, TouchPhase::Ended);
-        assert_eq!(ended[0].position, point(px(80.), px(90.)));
+        let ended = send(
+            &mut tracker,
+            2,
+            PointerMessage::Up,
+            PointerDevice::Unknown,
+            &[],
+        );
+        assert!(ended.consume);
+        assert_eq!(ended.events.len(), 1);
+        assert_eq!(ended.events[0].id, second.events[0].id);
+        assert_eq!(ended.events[0].phase, TouchPhase::Ended);
+        assert_eq!(ended.events[0].position, point(px(80.), px(90.)));
     }
 
     #[test]
     fn duplicate_down_and_non_touch_reuse_cancel_stale_contact() {
         let mut tracker = TouchTracker::default();
-        let first =
-            build_touch_events(&mut tracker, 4, TouchMessageKind::Down, &[sample(10., 10.)]);
-        let second =
-            build_touch_events(&mut tracker, 4, TouchMessageKind::Down, &[sample(50., 60.)]);
-        assert_eq!(second.len(), 2);
-        assert_eq!(
-            (second[0].id, second[0].phase, second[0].position),
-            (first[0].id, TouchPhase::Cancelled, point(px(10.), px(10.)))
+        let first = send(
+            &mut tracker,
+            4,
+            PointerMessage::Down,
+            PointerDevice::Touch,
+            &[sample(10., 10.)],
         );
-        assert_ne!(second[1].id, first[0].id);
+        let second = send(
+            &mut tracker,
+            4,
+            PointerMessage::Down,
+            PointerDevice::Touch,
+            &[sample(50., 60.)],
+        );
+        assert!(second.consume);
+        assert_eq!(second.events.len(), 2);
         assert_eq!(
-            (second[1].phase, second[1].position),
+            (
+                second.events[0].id,
+                second.events[0].phase,
+                second.events[0].position
+            ),
+            (
+                first.events[0].id,
+                TouchPhase::Cancelled,
+                point(px(10.), px(10.))
+            )
+        );
+        assert_ne!(second.events[1].id, first.events[0].id);
+        assert_eq!(
+            (second.events[1].phase, second.events[1].position),
             (TouchPhase::Started, point(px(50.), px(60.)))
         );
 
-        let stale = tracker.cancel_stale(4).unwrap();
-        assert_eq!(
-            (stale.id, stale.phase, stale.position),
-            (second[1].id, TouchPhase::Cancelled, point(px(50.), px(60.)))
+        let stale = send(
+            &mut tracker,
+            4,
+            PointerMessage::Down,
+            PointerDevice::NonTouch,
+            &[],
         );
-        assert!(tracker.cancel_stale(4).is_none());
+        assert!(!stale.consume);
+        assert_eq!(stale.events.len(), 1);
+        assert_eq!(
+            (
+                stale.events[0].id,
+                stale.events[0].phase,
+                stale.events[0].position
+            ),
+            (
+                second.events[1].id,
+                TouchPhase::Cancelled,
+                point(px(50.), px(60.))
+            )
+        );
+    }
+
+    #[test]
+    fn pointer_info_failures_keep_sequence_handling_consistent() {
+        let mut tracker = TouchTracker::default();
+
+        assert!(
+            !send(
+                &mut tracker,
+                20,
+                PointerMessage::Down,
+                PointerDevice::Unknown,
+                &[sample(10., 10.)],
+            )
+            .consume
+        );
+        assert!(
+            !send(
+                &mut tracker,
+                20,
+                PointerMessage::Update,
+                PointerDevice::Touch,
+                &[sample(15., 20.)],
+            )
+            .consume
+        );
+        assert!(
+            !send(
+                &mut tracker,
+                20,
+                PointerMessage::Up,
+                PointerDevice::Touch,
+                &[sample(15., 20.)],
+            )
+            .consume
+        );
+        assert!(
+            !send(
+                &mut tracker,
+                20,
+                PointerMessage::Leave,
+                PointerDevice::Touch,
+                &[],
+            )
+            .consume
+        );
+
+        assert!(
+            !send(
+                &mut tracker,
+                21,
+                PointerMessage::Enter,
+                PointerDevice::Unknown,
+                &[],
+            )
+            .consume
+        );
+        assert!(
+            !send(
+                &mut tracker,
+                21,
+                PointerMessage::Down,
+                PointerDevice::Touch,
+                &[sample(10., 10.)],
+            )
+            .consume
+        );
+        assert!(
+            !send(
+                &mut tracker,
+                21,
+                PointerMessage::Leave,
+                PointerDevice::Touch,
+                &[],
+            )
+            .consume
+        );
+
+        assert!(
+            send(
+                &mut tracker,
+                21,
+                PointerMessage::Enter,
+                PointerDevice::Touch,
+                &[],
+            )
+            .consume
+        );
+        let down_fallback = send(
+            &mut tracker,
+            21,
+            PointerMessage::Down,
+            PointerDevice::Unknown,
+            &[sample(30., 40.)],
+        );
+        assert!(down_fallback.consume);
+        assert_eq!(down_fallback.events.len(), 1);
+        assert_eq!(down_fallback.events[0].phase, TouchPhase::Started);
+
+        let canceled_update = tracker.handle_message(
+            21,
+            PointerMessage::Update,
+            true,
+            PointerDevice::Unknown,
+            SmallVec::new,
+        );
+        assert!(canceled_update.consume);
+        assert_eq!(canceled_update.events.len(), 1);
+        assert_eq!(canceled_update.events[0].phase, TouchPhase::Cancelled);
+
+        let trailing_leave = send(
+            &mut tracker,
+            21,
+            PointerMessage::Leave,
+            PointerDevice::Unknown,
+            &[],
+        );
+        assert!(trailing_leave.consume);
+        assert!(trailing_leave.events.is_empty());
     }
 }
