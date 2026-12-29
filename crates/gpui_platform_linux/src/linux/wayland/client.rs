@@ -839,9 +839,10 @@ impl WaylandScrollState {
         self.event_received = false;
 
         let discrete = self.discrete_delta.take();
-        // For mouse wheels, Wayland sends both `Axis` and `AxisDiscrete`/`AxisValue120`;
-        // keep the discrete delta and ignore the paired continuous angle.
-        let continuous = if source == Some(AxisSource::Wheel) || discrete.is_some() {
+        // When both discrete wheel steps and a paired continuous angle arrive in the same frame,
+        // keep the discrete delta and ignore the paired continuous angle. If a wheel frame carries
+        // only `Axis` without `AxisDiscrete`/`AxisValue120`, keep its continuous delta as `Moved`.
+        let continuous = if discrete.is_some() {
             self.continuous_delta.take();
             None
         } else {
@@ -4133,6 +4134,30 @@ mod tests {
         assert_eq!(
             scroll_steps(scroll.finish_frame()),
             [ScrollStep::Pixels(15.0, 0.0, TouchPhase::Moved)]
+        );
+        assert!(scroll.cancel().is_none());
+    }
+
+    #[test]
+    fn wheel_without_discrete_keeps_continuous_delta_and_ends_finger() {
+        let mut scroll = WaylandScrollState::default();
+        scroll.on_axis_source(AxisSource::Finger);
+        scroll.on_axis(wl_pointer::Axis::HorizontalScroll, -10.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [ScrollStep::Pixels(30.0, 0.0, TouchPhase::Started)]
+        );
+
+        // Wheel frame with only `Axis` (no `AxisDiscrete`/`AxisValue120`) still delivers Pixels/Moved
+        // and closes the prior active Finger gesture.
+        scroll.on_axis_source(AxisSource::Wheel);
+        scroll.on_axis(wl_pointer::Axis::VerticalScroll, 15.0, false, -1.0, -1.0);
+        assert_eq!(
+            scroll_steps(scroll.finish_frame()),
+            [
+                ScrollStep::Pixels(0.0, 0.0, TouchPhase::Ended),
+                ScrollStep::Pixels(0.0, -45.0, TouchPhase::Moved),
+            ]
         );
         assert!(scroll.cancel().is_none());
     }
